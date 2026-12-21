@@ -1,5 +1,10 @@
 # DevNAT
 
+[![CI](https://github.com/AlexandreAlan/devnat/actions/workflows/ci.yml/badge.svg)](https://github.com/AlexandreAlan/devnat/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AlexandreAlan/devnat)](https://github.com/AlexandreAlan/devnat/releases)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 **Expose any local service to the internet over a single outbound `:443` tunnel — no port forwarding, no firewall changes, no public IP.**
 
 DevNAT is a small, self-hostable reverse-tunnel built for developers who need to
@@ -23,6 +28,19 @@ get a public HTTPS URL backed by your own relay. The agent dials **out** on port
 > can only open `https://` to a name that resolves to a **public** IP. So a thin
 > public relay is required. DevNAT keeps that relay minimal — it only multiplexes
 > and forwards; your service and its data stay entirely on your machine.
+
+---
+
+## Why DevNAT?
+
+| Feature | DevNAT | ngrok | Cloudflare Tunnel | frp |
+|---|---|---|---|---|
+| **100% Self-Hosted (no vendor account)** | Yes | No | No | Yes |
+| **Single static binary (agent + relay)** | Yes | Agent only | Agent only | Separate (`frpc`/`frps`) |
+| **Zero-config automatic HTTPS (TLS-ALPN-01)** | Yes | Yes | Yes | Manual / external proxy |
+| **Built-in local request inspector (`:4040`)** | Yes | Yes | No | Basic dashboard |
+| **No interstitial warning page** | Yes | Paid only | Yes | Yes |
+| **No DNS API tokens needed** | Yes (wildcard `A` only) | Yes | Requires CF DNS | Manual |
 
 ---
 
