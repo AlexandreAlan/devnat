@@ -22,6 +22,7 @@ func tcpCmd() *cobra.Command {
 		token      string
 		remotePort int
 		expires    time.Duration
+		reconnect  bool
 	)
 
 	cmd := &cobra.Command{
@@ -44,6 +45,7 @@ func tcpCmd() *cobra.Command {
 				Token:      token,
 				RemotePort: remotePort,
 				Expires:    expires,
+				Reconnect:  reconnect,
 			})
 			if err != nil {
 				return err
@@ -58,6 +60,7 @@ func tcpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&token, "token", os.Getenv("DEVNAT_TOKEN"), "auth token for the relay")
 	cmd.Flags().IntVar(&remotePort, "remote-port", 0, "requested public TCP port on the relay (auto if 0)")
 	cmd.Flags().DurationVar(&expires, "expires", 0, "automatically close the tunnel after this duration (e.g. 30m, 2h)")
+	cmd.Flags().BoolVar(&reconnect, "reconnect", true, "automatically reconnect if the tunnel drops")
 	return cmd
 }
 

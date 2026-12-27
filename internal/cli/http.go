@@ -22,6 +22,7 @@ func httpCmd() *cobra.Command {
 		password  string
 		expires   time.Duration
 		dashboard string
+		reconnect bool
 	)
 
 	cmd := &cobra.Command{
@@ -46,6 +47,7 @@ func httpCmd() *cobra.Command {
 				Password:  password,
 				Expires:   expires,
 				Dashboard: dashboard,
+				Reconnect: reconnect,
 			})
 			if err != nil {
 				return err
@@ -62,6 +64,7 @@ func httpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&password, "password", os.Getenv("DEVNAT_PASSWORD"), "require a password for visitors")
 	cmd.Flags().DurationVar(&expires, "expires", 0, "automatically close the tunnel after this duration (e.g. 30m, 2h)")
 	cmd.Flags().StringVar(&dashboard, "dashboard", "127.0.0.1:4040", "local dashboard address (empty to disable)")
+	cmd.Flags().BoolVar(&reconnect, "reconnect", true, "automatically reconnect if the tunnel drops")
 	return cmd
 }
 

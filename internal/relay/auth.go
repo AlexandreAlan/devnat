@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"fmt"
 	"html/template"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -48,6 +52,25 @@ func (t *tunnelEntry) validCookie(r *http.Request) bool {
 	return hmac.Equal(got, expected)
 }
 
+func authLimitKey(sub string, r *http.Request) string {
+	return sub + "|" + clientIP(r)
+}
+
+func writeRateLimited(w http.ResponseWriter, r *http.Request, sub, next string, wait time.Duration) {
+	secs := int(math.Ceil(wait.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	if wantsHTML(r) {
+		renderAuthPage(w, http.StatusTooManyRequests, sub, next,
+			fmt.Sprintf("Too many failed attempts. Try again in %ds.", secs))
+		return
+	}
+	http.Error(w, fmt.Sprintf("devnat: too many failed password attempts; retry after %ds", secs), http.StatusTooManyRequests)
+}
+
 // checkVisitorAuth enforces optional password protection on an HTTP tunnel.
 // It returns true if the request is authorized to proceed to the proxy, or
 // false if it already wrote an auth challenge / redirect response.
@@ -61,15 +84,24 @@ func (s *Server) checkVisitorAuth(w http.ResponseWriter, r *http.Request, entry 
 		return false
 	}
 
-	// Allow HTTP Basic Auth (works with curl -u :password and API clients).
-	if _, pass, ok := r.BasicAuth(); ok && entry.checkPassword(pass) {
-		return true
-	}
-
 	// Allow valid HMAC-signed session cookie for browsers.
 	if entry.validCookie(r) {
 		stripAuthCookie(r)
 		return true
+	}
+
+	// Allow HTTP Basic Auth (works with curl -u :password and API clients).
+	if _, pass, ok := r.BasicAuth(); ok {
+		key := authLimitKey(entry.subdomain, r)
+		if allowed, wait := s.authLimit.allow(key); !allowed {
+			writeRateLimited(w, r, entry.subdomain, r.URL.RequestURI(), wait)
+			return false
+		}
+		if entry.checkPassword(pass) {
+			s.authLimit.reset(key)
+			return true
+		}
+		s.authLimit.recordFailure(key)
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -93,12 +125,20 @@ func (s *Server) handleAuthSubmit(w http.ResponseWriter, r *http.Request, entry 
 
 	pass := r.FormValue("password")
 	next := sanitizeNext(r.FormValue("next"))
+	key := authLimitKey(entry.subdomain, r)
+
+	if allowed, wait := s.authLimit.allow(key); !allowed {
+		writeRateLimited(w, r, entry.subdomain, next, wait)
+		return
+	}
 
 	if !entry.checkPassword(pass) {
+		s.authLimit.recordFailure(key)
 		renderAuthPage(w, http.StatusUnauthorized, entry.subdomain, next, "Incorrect password.")
 		return
 	}
 
+	s.authLimit.reset(key)
 	cookie := &http.Cookie{
 		Name:     authCookieName,
 		Value:    entry.cookieToken(),

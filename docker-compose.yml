@@ -18,6 +18,7 @@ services:
       DEVNAT_TOKEN: ${DEVNAT_TOKEN:-}
       DEVNAT_TCP_PORTS: ${DEVNAT_TCP_PORTS:-}
       DEVNAT_MAX_TTL: ${DEVNAT_MAX_TTL:-}
+      DEVNAT_MAX_TUNNELS: ${DEVNAT_MAX_TUNNELS:-0}
       DEVNAT_CERT_DIR: /data/certmagic
     volumes:
       - certs:/data/certmagic

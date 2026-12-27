@@ -19,12 +19,15 @@ import (
 
 // TCPConfig configures a raw TCP tunnel agent.
 type TCPConfig struct {
-	Relay      string                        // relay base URL, e.g. wss://devnat.example.com
-	Local      string                        // local host:port, e.g. 127.0.0.1:5432
-	Token      string
-	RemotePort int                           // optional requested public port on the relay
-	Expires    time.Duration                 // optional tunnel lifetime (0 = no expiry)
-	OnReady    func(tunnel.RegisterResponse) // optional hook invoked once tunnel is open
+	Relay             string                        // relay base URL, e.g. wss://devnat.example.com
+	Local             string                        // local host:port, e.g. 127.0.0.1:5432
+	Token             string
+	RemotePort        int                           // optional requested public port on the relay
+	Expires           time.Duration                 // optional tunnel lifetime (0 = no expiry)
+	Reconnect         bool                          // automatically reconnect on unexpected disconnects
+	ReconnectMinDelay time.Duration                 // initial backoff delay (default 1s)
+	ReconnectMaxDelay time.Duration                 // max backoff delay (default 30s)
+	OnReady           func(tunnel.RegisterResponse) // optional hook invoked once tunnel is open
 }
 
 // TCPAgent forwards raw TCP streams from the relay to a local TCP endpoint.
@@ -48,32 +51,84 @@ func NewTCP(cfg TCPConfig) (*TCPAgent, error) {
 }
 
 // Run connects to the relay and forwards raw TCP connections until the context
-// is cancelled, the tunnel expires, or the connection drops.
+// is cancelled, the tunnel expires, or (when Reconnect is false) the
+// connection drops.
 func (a *TCPAgent) Run(ctx context.Context) error {
+	bo := newBackoff(a.cfg.ReconnectMinDelay, a.cfg.ReconnectMaxDelay)
+	desiredPort := a.cfg.RemotePort
+	var deadline time.Time
+	hasConnected := false
+
+	for {
+		var expiresSec int64
+		if !deadline.IsZero() {
+			rem := time.Until(deadline)
+			if rem < time.Second {
+				log.Printf("tunnel expired")
+				return nil
+			}
+			expiresSec = int64(rem / time.Second)
+		} else if a.cfg.Expires > 0 {
+			expiresSec = int64(a.cfg.Expires / time.Second)
+		}
+
+		start := time.Now()
+		reg, expired, err := a.runOnce(ctx, desiredPort, expiresSec, hasConnected)
+		if reg.Port > 0 {
+			desiredPort = reg.Port
+			hasConnected = true
+		}
+		if reg.ExpiresAt != nil && deadline.IsZero() {
+			deadline = *reg.ExpiresAt
+		}
+
+		if ctx.Err() != nil || expired {
+			return nil
+		}
+		if !a.cfg.Reconnect || isPermanent(err) {
+			return err
+		}
+
+		if hasConnected && time.Since(start) >= 10*time.Second {
+			bo.reset()
+		}
+		wait := bo.next()
+		log.Printf("connection lost (%v); reconnecting in %s...", err, wait.Round(10*time.Millisecond))
+		if !sleepCtx(ctx, wait) {
+			return nil
+		}
+	}
+}
+
+func (a *TCPAgent) runOnce(ctx context.Context, remotePort int, expiresSec int64, reconnecting bool) (tunnel.RegisterResponse, bool, error) {
 	wsURL := strings.TrimRight(a.cfg.Relay, "/") + tunnel.TunnelPath
 	c, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
-		return fmt.Errorf("connect relay: %w", err)
+		return tunnel.RegisterResponse{}, false, fmt.Errorf("connect relay: %w", err)
 	}
 
 	if err := wsjson.Write(ctx, c, tunnel.RegisterRequest{
 		Token:      a.cfg.Token,
 		Mode:       tunnel.ModeTCP,
-		RemotePort: a.cfg.RemotePort,
-		ExpiresSec: int64(a.cfg.Expires / time.Second),
+		RemotePort: remotePort,
+		ExpiresSec: expiresSec,
 	}); err != nil {
 		c.Close(websocket.StatusInternalError, "register write")
-		return fmt.Errorf("register: %w", err)
+		return tunnel.RegisterResponse{}, false, fmt.Errorf("register: %w", err)
 	}
 
 	var resp tunnel.RegisterResponse
 	if err := wsjson.Read(ctx, c, &resp); err != nil {
 		c.Close(websocket.StatusInternalError, "register read")
-		return fmt.Errorf("register response: %w", err)
+		return tunnel.RegisterResponse{}, false, fmt.Errorf("register response: %w", err)
 	}
 	if !resp.OK {
 		c.Close(websocket.StatusNormalClosure, "rejected")
-		return fmt.Errorf("relay rejected tunnel: %s", resp.Error)
+		rejErr := fmt.Errorf("relay rejected tunnel: %s", resp.Error)
+		if !reconnecting || !isRetryableRejection(resp.Error) {
+			return tunnel.RegisterResponse{}, false, permanentError{err: rejErr}
+		}
+		return tunnel.RegisterResponse{}, false, rejErr
 	}
 
 	tagSuffix := ""
@@ -90,7 +145,7 @@ func (a *TCPAgent) Run(ctx context.Context) error {
 	sess, err := smux.Server(nc, tunnel.SmuxConfig())
 	if err != nil {
 		c.Close(websocket.StatusInternalError, "mux init")
-		return fmt.Errorf("mux: %w", err)
+		return resp, false, fmt.Errorf("mux: %w", err)
 	}
 	defer sess.Close()
 
@@ -107,9 +162,14 @@ func (a *TCPAgent) Run(ctx context.Context) error {
 		a.cfg.OnReady(resp)
 	}
 
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		_ = sess.Close()
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-done:
+		}
 	}()
 
 	var connSeq atomic.Uint64
@@ -117,13 +177,13 @@ func (a *TCPAgent) Run(ctx context.Context) error {
 		stream, err := sess.AcceptStream()
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil
+				return resp, false, nil
 			}
 			if expired.Load() || (resp.ExpiresAt != nil && !time.Now().Before(resp.ExpiresAt.Add(-time.Second))) {
 				log.Printf("tunnel expired (%s)", resp.URL)
-				return nil
+				return resp, true, nil
 			}
-			return err
+			return resp, false, err
 		}
 		id := connSeq.Add(1)
 		go a.forwardStream(id, stream)

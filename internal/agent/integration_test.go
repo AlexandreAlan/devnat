@@ -3,6 +3,7 @@ package agent_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -529,4 +531,321 @@ func TestDashboardMetaAndInspector(t *testing.T) {
 		t.Fatalf("agent exit error: %v", err)
 	}
 }
+
+func TestPasswordRateLimitAndMaxTunnels(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	ts, wsURL := startTestRelay(t, relay.Config{
+		Domain:          "devnat.test",
+		Dev:             true,
+		MaxTunnels:      1,
+		AuthMaxFailures: 3,
+		AuthWindow:      30 * time.Second,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan tunnel.RegisterResponse, 1)
+	a1, err := agent.New(agent.Config{
+		Relay:     wsURL,
+		Local:     backend.URL,
+		Subdomain: "rl",
+		Password:  "correct-horse",
+		OnReady:   func(r tunnel.RegisterResponse) { ready <- r },
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a1.Run(ctx) }()
+	<-ready
+
+	// 1. Second tunnel must be rejected by MaxTunnels=1.
+	a2, err := agent.New(agent.Config{
+		Relay:     wsURL,
+		Local:     backend.URL,
+		Subdomain: "second",
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := a2.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "limit reached") {
+		t.Fatalf("expected tunnel limit reached error, got: %v", err)
+	}
+
+	// 2. Three failed password attempts return 401, fourth returns 429 + Retry-After.
+	for i := range 3 {
+		resp := doSubdomainReq(t, ts, http.MethodGet, "rl", "/", nil, func(r *http.Request) {
+			r.SetBasicAuth("", "wrong")
+		})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got status %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+
+	resp := doSubdomainReq(t, ts, http.MethodGet, "rl", "/", nil, func(r *http.Request) {
+		r.SetBasicAuth("", "correct-horse")
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got status=%d retry=%q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+
+	cancel()
+	<-errCh
+}
+
+func TestInspectorHeadersBodyReplayAndClear(t *testing.T) {
+	var hits atomic.Int32
+	var lastAuth, lastSig, lastBody string
+	var mu sync.Mutex
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastAuth = r.Header.Get("Authorization")
+		lastSig = r.Header.Get("X-Hub-Signature")
+		lastBody = string(b)
+		mu.Unlock()
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Set-Cookie", "sid=topsecret")
+		fmt.Fprintf(w, `{"hit":%d}`, n)
+	}))
+	defer backend.Close()
+
+	ts, wsURL := startTestRelay(t, relay.Config{
+		Domain: "devnat.test",
+		Dev:    true,
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	dashAddr := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan tunnel.RegisterResponse, 1)
+	a, err := agent.New(agent.Config{
+		Relay:     wsURL,
+		Local:     backend.URL,
+		Subdomain: "hook",
+		Dashboard: dashAddr,
+		OnReady:   func(r tunnel.RegisterResponse) { ready <- r },
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.Run(ctx) }()
+	<-ready
+
+	// Send webhook POST through the tunnel.
+	payload := `{"event":"message.created","from":"5585999999999"}`
+	resp := doSubdomainReq(t, ts, http.MethodPost, "hook", "/webhook?src=wa", strings.NewReader(payload), func(r *http.Request) {
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer supersecret")
+		r.Header.Set("X-Hub-Signature", "sha256=deadbeef")
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook status = %d, want 200", resp.StatusCode)
+	}
+
+	// Wait for dashboard to serve summaries.
+	var list []struct {
+		ID       uint64 `json:"id"`
+		Path     string `json:"path"`
+		Replayed bool   `json:"replayed"`
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.Get("http://" + dashAddr + "/api/requests")
+		if err == nil {
+			_ = json.NewDecoder(r.Body).Decode(&list)
+			r.Body.Close()
+			if len(list) > 0 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(list) != 1 || list[0].Path != "/webhook?src=wa" {
+		t.Fatalf("unexpected summaries: %+v", list)
+	}
+
+	// Fetch detail record and check body capture + header redaction.
+	detResp, err := http.Get(fmt.Sprintf("http://%s/api/requests/%d", dashAddr, list[0].ID))
+	if err != nil {
+		t.Fatalf("GET detail: %v", err)
+	}
+	var detail struct {
+		ReqHeaders  map[string][]string `json:"reqHeaders"`
+		ReqBody     string              `json:"reqBody"`
+		RespHeaders map[string][]string `json:"respHeaders"`
+		RespBody    string              `json:"respBody"`
+	}
+	_ = json.NewDecoder(detResp.Body).Decode(&detail)
+	detResp.Body.Close()
+
+	if detail.ReqBody != payload {
+		t.Fatalf("ReqBody = %q, want %q", detail.ReqBody, payload)
+	}
+	if detail.RespBody != `{"hit":1}` {
+		t.Fatalf("RespBody = %q, want %q", detail.RespBody, `{"hit":1}`)
+	}
+	if got := detail.ReqHeaders["Authorization"]; len(got) != 1 || got[0] != "[redacted]" {
+		t.Fatalf("expected Authorization redacted, got %v", got)
+	}
+	if got := detail.RespHeaders["Set-Cookie"]; len(got) != 1 || got[0] != "[redacted]" {
+		t.Fatalf("expected Set-Cookie redacted, got %v", got)
+	}
+	if got := detail.ReqHeaders["X-Hub-Signature"]; len(got) != 1 || got[0] != "sha256=deadbeef" {
+		t.Fatalf("expected X-Hub-Signature preserved, got %v", got)
+	}
+
+	// Replay the webhook locally and verify exact raw headers & body arrive at backend.
+	repResp, err := http.Post(fmt.Sprintf("http://%s/api/requests/%d/replay", dashAddr, list[0].ID), "", nil)
+	if err != nil {
+		t.Fatalf("POST replay: %v", err)
+	}
+	var replayed struct {
+		ID       uint64 `json:"id"`
+		Status   int    `json:"status"`
+		RespBody string `json:"respBody"`
+		Replayed bool   `json:"replayed"`
+	}
+	_ = json.NewDecoder(repResp.Body).Decode(&replayed)
+	repResp.Body.Close()
+
+	if repResp.StatusCode != http.StatusOK || !replayed.Replayed || replayed.RespBody != `{"hit":2}` {
+		t.Fatalf("unexpected replay response: status=%d rec=%+v", repResp.StatusCode, replayed)
+	}
+	mu.Lock()
+	if lastAuth != "Bearer supersecret" || lastSig != "sha256=deadbeef" || lastBody != payload {
+		t.Fatalf("replay lost raw headers/body: auth=%q sig=%q body=%q", lastAuth, lastSig, lastBody)
+	}
+	mu.Unlock()
+
+	// Clear inspector via DELETE /api/requests.
+	delReq, _ := http.NewRequest(http.MethodDelete, "http://"+dashAddr+"/api/requests", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /api/requests: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d, want 204", delResp.StatusCode)
+	}
+
+	afterResp, err := http.Get("http://" + dashAddr + "/api/requests")
+	if err != nil {
+		t.Fatalf("GET after clear: %v", err)
+	}
+	var after []any
+	_ = json.NewDecoder(afterResp.Body).Decode(&after)
+	afterResp.Body.Close()
+	if len(after) != 0 {
+		t.Fatalf("expected 0 requests after clear, got %d", len(after))
+	}
+
+	cancel()
+	<-errCh
+}
+
+func TestAutoReconnectPreservesSubdomain(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "reconnected-ok")
+	}))
+	defer backend.Close()
+
+	// Helper to start a relay bound to a specific TCP address.
+	startOn := func(addr string) (*relay.Server, *http.Server, string) {
+		srv, err := relay.New(relay.Config{Domain: "devnat.test", Dev: true})
+		if err != nil {
+			t.Fatalf("relay.New: %v", err)
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("listen %s: %v", addr, err)
+		}
+		hs := &http.Server{Handler: srv}
+		go func() { _ = hs.Serve(ln) }()
+		return srv, hs, ln.Addr().String()
+	}
+
+	relay1Srv, relay1, relayAddr := startOn("127.0.0.1:0")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	readyCh := make(chan tunnel.RegisterResponse, 4)
+	a, err := agent.New(agent.Config{
+		Relay:             "ws://" + relayAddr,
+		Local:             backend.URL,
+		Reconnect:         true,
+		ReconnectMinDelay: 30 * time.Millisecond,
+		ReconnectMaxDelay: 100 * time.Millisecond,
+		OnReady:           func(r tunnel.RegisterResponse) { readyCh <- r },
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.Run(ctx) }()
+
+	// First connection gets a random subdomain.
+	first := <-readyCh
+	if first.Subdomain == "" {
+		t.Fatal("expected non-empty random subdomain")
+	}
+
+	// Simulate relay restart by closing both active sessions and listener.
+	relay1Srv.Close()
+	_ = relay1.Close()
+
+	// Start relay #2 on the exact same address.
+	relay2Srv, relay2, _ := startOn(relayAddr)
+	defer relay2Srv.Close()
+	defer relay2.Close()
+
+	// Agent should automatically reconnect and reclaim the exact same subdomain.
+	var second tunnel.RegisterResponse
+	select {
+	case second = <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for agent auto-reconnect")
+	}
+	if second.Subdomain != first.Subdomain {
+		t.Fatalf("reconnected subdomain = %q, want %q", second.Subdomain, first.Subdomain)
+	}
+
+	// Traffic flows cleanly over the reconnected tunnel.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+relayAddr+"/", nil)
+	req.Host = second.Subdomain + ".devnat.test"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request after reconnect: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "reconnected-ok" {
+		t.Fatalf("after reconnect got status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("agent exit error: %v", err)
+	}
+}
+
 

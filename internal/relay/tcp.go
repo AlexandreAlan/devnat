@@ -7,7 +7,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/xtaci/smux"
 )
+
+type tcpEntry struct {
+	ln   net.Listener
+	sess *smux.Session
+}
 
 // tcpPool manages public TCP ports allocated to raw TCP tunnels.
 type tcpPool struct {
@@ -15,13 +22,13 @@ type tcpPool struct {
 	enabled bool
 	min     int
 	max     int
-	inUse   map[int]bool
+	inUse   map[int]*tcpEntry
 }
 
 func newTCPPool(spec string) (*tcpPool, error) {
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
-		return &tcpPool{inUse: make(map[int]bool)}, nil
+		return &tcpPool{inUse: make(map[int]*tcpEntry)}, nil
 	}
 	minPort, maxPort, err := parsePortRange(spec)
 	if err != nil {
@@ -31,7 +38,7 @@ func newTCPPool(spec string) (*tcpPool, error) {
 		enabled: true,
 		min:     minPort,
 		max:     maxPort,
-		inUse:   make(map[int]bool),
+		inUse:   make(map[int]*tcpEntry),
 	}, nil
 }
 
@@ -88,14 +95,14 @@ func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
 		if p.enabled && (requested < p.min || requested > p.max) {
 			return nil, 0, fmt.Errorf("requested port %d outside allowed range %d-%d", requested, p.min, p.max)
 		}
-		if p.inUse[requested] {
+		if _, busy := p.inUse[requested]; busy {
 			return nil, 0, fmt.Errorf("port in use: %d", requested)
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", requested))
 		if err != nil {
 			return nil, 0, fmt.Errorf("bind port %d: %w", requested, err)
 		}
-		p.inUse[requested] = true
+		p.inUse[requested] = &tcpEntry{ln: ln}
 		return ln, requested, nil
 	}
 
@@ -106,22 +113,30 @@ func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
 			return nil, 0, err
 		}
 		port := ln.Addr().(*net.TCPAddr).Port
-		p.inUse[port] = true
+		p.inUse[port] = &tcpEntry{ln: ln}
 		return ln, port, nil
 	}
 
 	for port := p.min; port <= p.max; port++ {
-		if p.inUse[port] {
+		if _, busy := p.inUse[port]; busy {
 			continue
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 		if err != nil {
 			continue
 		}
-		p.inUse[port] = true
+		p.inUse[port] = &tcpEntry{ln: ln}
 		return ln, port, nil
 	}
 	return nil, 0, fmt.Errorf("no free TCP ports available in range %d-%d", p.min, p.max)
+}
+
+func (p *tcpPool) bindSession(port int, sess *smux.Session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.inUse[port]; ok {
+		e.sess = sess
+	}
 }
 
 func (p *tcpPool) release(port int) {
@@ -134,6 +149,23 @@ func (p *tcpPool) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.inUse)
+}
+
+func (p *tcpPool) closeAll() {
+	p.mu.Lock()
+	entries := make([]tcpEntry, 0, len(p.inUse))
+	for _, e := range p.inUse {
+		entries = append(entries, *e)
+	}
+	p.mu.Unlock()
+	for _, e := range entries {
+		if e.ln != nil {
+			_ = e.ln.Close()
+		}
+		if e.sess != nil {
+			_ = e.sess.Close()
+		}
+	}
 }
 
 // pipeConns copies bytes bidirectionally between two net.Conns and ensures

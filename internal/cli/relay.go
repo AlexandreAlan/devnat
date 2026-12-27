@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -18,6 +19,13 @@ func relayCmd() *cobra.Command {
 		cfg        relay.Config
 		maxTTLSpec string
 	)
+
+	defaultMaxTunnels := 0
+	if v := os.Getenv("DEVNAT_MAX_TUNNELS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			defaultMaxTunnels = n
+		}
+	}
 
 	cmd := &cobra.Command{
 		Use:   "relay",
@@ -54,5 +62,6 @@ func relayCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&cfg.Dev, "dev", false, "dev mode: plain HTTP, no TLS")
 	cmd.Flags().StringVar(&cfg.TCPPorts, "tcp-ports", os.Getenv("DEVNAT_TCP_PORTS"), "port range for raw TCP tunnels (e.g. 10000-10100; empty disables in prod)")
 	cmd.Flags().StringVar(&maxTTLSpec, "max-ttl", os.Getenv("DEVNAT_MAX_TTL"), "maximum tunnel duration (e.g. 24h; empty = unlimited)")
+	cmd.Flags().IntVar(&cfg.MaxTunnels, "max-tunnels", defaultMaxTunnels, "maximum concurrent active tunnels (0 = unlimited)")
 	return cmd
 }

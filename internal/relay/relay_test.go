@@ -147,3 +147,38 @@ func TestResolveExpiryMaxTTLCap(t *testing.T) {
 		t.Fatal("expected error for negative expires_sec")
 	}
 }
+
+func TestAuthLimiterWindowAndReset(t *testing.T) {
+	lim := newAuthLimiter(2, 80*time.Millisecond)
+	key := "demo|127.0.0.1"
+
+	if ok, _ := lim.allow(key); !ok {
+		t.Fatal("initial attempt should be allowed")
+	}
+	lim.recordFailure(key)
+	if ok, _ := lim.allow(key); !ok {
+		t.Fatal("attempt 2 should be allowed")
+	}
+	lim.recordFailure(key)
+	if ok, wait := lim.allow(key); ok || wait <= 0 {
+		t.Fatalf("expected block after 2 failures, got ok=%v wait=%v", ok, wait)
+	}
+
+	// Reset clears failures immediately.
+	lim.reset(key)
+	if ok, _ := lim.allow(key); !ok {
+		t.Fatal("expected allow after reset")
+	}
+
+	// Window expiry clears failures automatically.
+	lim.recordFailure(key)
+	lim.recordFailure(key)
+	if ok, _ := lim.allow(key); ok {
+		t.Fatal("expected block before window expires")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if ok, _ := lim.allow(key); !ok {
+		t.Fatal("expected allow after window expiry")
+	}
+}
+

@@ -53,17 +53,22 @@ behind NAT, CGNAT, dynamic IPs and corporate firewalls.
 - **One outbound connection on 443** — traverses NAT/CGNAT without opening ports.
 - **Automatic HTTPS** — per-subdomain Let's Encrypt certificates issued on demand
   (TLS-ALPN-01), so you only need a wildcard DNS record, not DNS-API credentials.
+- **Auto-reconnect with backoff** — survives Wi-Fi switches and relay restarts,
+  reclaiming the same subdomain/port and preserving remaining `--expires` TTL.
 - **Password-protected links (`--password`)** — minimal dark-mode unlock screen
-  with `HttpOnly` HMAC cookies for browsers, plus HTTP Basic Auth for `curl`/APIs.
+  with `HttpOnly` HMAC cookies for browsers, HTTP Basic Auth for `curl`/APIs,
+  and per-IP brute-force rate limiting (`429 Too Many Requests`).
 - **Expiring tunnels (`--expires`)** — auto-close demo links after a TTL (e.g.
   `30m`, `2h`), with optional relay-side `--max-ttl` enforcement.
 - **Raw TCP tunnels (`devnat tcp`)** — expose SSH, Postgres, Redis or any TCP
   service over the same outbound `:443` multiplexed tunnel.
+- **Local request inspector + Replay (`:4040`)** — dark-mode dashboard with
+  live URL/copy button, connection status, TTL countdown, request/response
+  headers & JSON body viewer (with sensitive header redaction), search/status
+  filters, and one-click local webhook **Replay**.
 - **Single static binary** — same binary is both `agent` and `relay`.
-- **Local request inspector** — built-in dark-mode dashboard at
-  `http://127.0.0.1:4040` showing live URL, copy button, TTL countdown, and traffic.
-- **Token auth** — constant-time shared secret verification gating who can open
-  tunnels on your relay.
+- **Token auth & relay limits** — constant-time shared secret verification plus
+  optional `--max-tunnels` cap.
 
 ---
 
@@ -90,7 +95,8 @@ To also allow raw TCP tunnels (`devnat tcp`), expose a port range:
 devnat relay --domain example.com --email you@example.com \
   --token "$(openssl rand -hex 24)" \
   --tcp-ports 10000-10100 \
-  --max-ttl 24h
+  --max-ttl 24h \
+  --max-tunnels 50
 ```
 
 Or with Docker:
@@ -172,6 +178,7 @@ Every flag has an environment-variable equivalent where noted.
 | `--token` | `DEVNAT_TOKEN` | empty | Shared secret; empty = open relay. |
 | `--tcp-ports` | `DEVNAT_TCP_PORTS` | empty | Port range for raw TCP tunnels (e.g. `10000-10100`); empty disables TCP in prod. |
 | `--max-ttl` | `DEVNAT_MAX_TTL` | empty | Maximum tunnel lifetime (e.g. `24h`); empty = unlimited. |
+| `--max-tunnels` | `DEVNAT_MAX_TUNNELS` | `0` | Maximum concurrent active tunnels (`0` = unlimited). |
 | `--dev` | — | `false` | Plain HTTP, no TLS (local testing). |
 | — | `DEVNAT_CERT_DIR` | platform default | Where certificates are stored. |
 
@@ -185,6 +192,7 @@ Every flag has an environment-variable equivalent where noted.
 | `--password` | `DEVNAT_PASSWORD` | empty | Require a password from visitors (browser gate + Basic Auth). |
 | `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
 | `--dashboard` | — | `127.0.0.1:4040` | Local inspector address (empty to disable). |
+| `--reconnect` | — | `true` | Automatically reconnect with exponential backoff if the tunnel drops. |
 
 ### TCP Agent (`devnat tcp [host:]port`)
 
@@ -194,6 +202,7 @@ Every flag has an environment-variable equivalent where noted.
 | `--token` | `DEVNAT_TOKEN` | empty | Auth token for the relay. |
 | `--remote-port` | — | `0` (auto) | Requested public TCP port on the relay. |
 | `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
+| `--reconnect` | — | `true` | Automatically reconnect with exponential backoff if the tunnel drops. |
 
 ---
 

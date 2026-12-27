@@ -22,21 +22,25 @@ import (
 
 // Config configures the relay gateway.
 type Config struct {
-	Addr     string        // listen address, e.g. ":443" or ":8000"
-	Domain   string        // public base domain, e.g. "devnat.example.com"
-	Token    string        // shared secret; empty disables auth
-	Email    string        // ACME contact email (used when TLS is enabled)
-	Dev      bool          // dev mode: plain HTTP, no TLS
-	TCPPorts string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
-	MaxTTL   time.Duration // optional maximum tunnel lifetime (0 = unlimited)
+	Addr            string        // listen address, e.g. ":443" or ":8000"
+	Domain          string        // public base domain, e.g. "devnat.example.com"
+	Token           string        // shared secret; empty disables auth
+	Email           string        // ACME contact email (used when TLS is enabled)
+	Dev             bool          // dev mode: plain HTTP, no TLS
+	TCPPorts        string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
+	MaxTTL          time.Duration // optional maximum tunnel lifetime (0 = unlimited)
+	MaxTunnels      int           // optional cap on total active tunnels (0 = unlimited)
+	AuthMaxFailures int           // failed password attempts allowed per window (default 10)
+	AuthWindow      time.Duration // password rate-limit window (default 1m)
 }
 
 // Server is the public relay/gateway.
 type Server struct {
-	cfg      Config
-	domain   string
-	registry *registry
-	tcpPool  *tcpPool
+	cfg       Config
+	domain    string
+	registry  *registry
+	tcpPool   *tcpPool
+	authLimit *authLimiter
 }
 
 // New validates the configuration and builds a relay server.
@@ -48,11 +52,15 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxTTL < 0 {
 		return nil, errors.New("relay: --max-ttl must be non-negative")
 	}
+	if cfg.MaxTunnels < 0 {
+		return nil, errors.New("relay: --max-tunnels must be non-negative")
+	}
 	return &Server{
-		cfg:      cfg,
-		domain:   strings.ToLower(strings.TrimSpace(cfg.Domain)),
-		registry: newRegistry(),
-		tcpPool:  pool,
+		cfg:       cfg,
+		domain:    strings.ToLower(strings.TrimSpace(cfg.Domain)),
+		registry:  newRegistry(),
+		tcpPool:   pool,
+		authLimit: newAuthLimiter(cfg.AuthMaxFailures, cfg.AuthWindow),
 	}, nil
 }
 
@@ -60,6 +68,12 @@ func New(cfg Config) (*Server, error) {
 // requests, and subdomain visitor traffic.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handle(w, r)
+}
+
+// Close terminates all active HTTP and TCP tunnel sessions on the relay.
+func (s *Server) Close() {
+	s.registry.closeAll()
+	s.tcpPool.closeAll()
 }
 
 // Run starts the relay and blocks until the context is cancelled or the
@@ -77,6 +91,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
+		s.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
@@ -141,6 +156,13 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Token != "" && !constantTimeEqual(req.Token, s.cfg.Token) {
 		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "invalid token"})
 		c.Close(websocket.StatusPolicyViolation, "invalid token")
+		return
+	}
+
+	if s.cfg.MaxTunnels > 0 && s.registry.count()+s.tcpPool.count() >= s.cfg.MaxTunnels {
+		msg := "relay tunnel limit reached"
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+		c.Close(websocket.StatusPolicyViolation, msg)
 		return
 	}
 
@@ -281,6 +303,7 @@ func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunn
 		return
 	}
 	defer sess.Close()
+	s.tcpPool.bindSession(port, sess)
 
 	if !expiresAt.IsZero() {
 		timer := time.AfterFunc(time.Until(expiresAt), func() {

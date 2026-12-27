@@ -84,3 +84,19 @@ func (r *registry) count() int {
 	defer r.mu.RUnlock()
 	return len(r.tunnels)
 }
+
+// closeAll closes every bound smux session so agents detect relay shutdown
+// immediately instead of hanging on hijacked WebSocket connections.
+func (r *registry) closeAll() {
+	r.mu.RLock()
+	sessions := make([]*smux.Session, 0, len(r.tunnels))
+	for _, t := range r.tunnels {
+		if t.session != nil {
+			sessions = append(sessions, t.session)
+		}
+	}
+	r.mu.RUnlock()
+	for _, sess := range sessions {
+		_ = sess.Close()
+	}
+}
