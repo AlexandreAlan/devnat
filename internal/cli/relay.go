@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -12,7 +14,10 @@ import (
 )
 
 func relayCmd() *cobra.Command {
-	var cfg relay.Config
+	var (
+		cfg        relay.Config
+		maxTTLSpec string
+	)
 
 	cmd := &cobra.Command{
 		Use:   "relay",
@@ -20,12 +25,25 @@ func relayCmd() *cobra.Command {
 		Long: "Run the public relay/gateway.\n\n" +
 			"Production (auto HTTPS, needs *.domain DNS -> this host):\n" +
 			"  devnat relay --domain devnat.example.com --email you@example.com --token <secret>\n\n" +
+			"With raw TCP tunnels enabled:\n" +
+			"  devnat relay --domain devnat.example.com --email you@example.com --token <secret> --tcp-ports 10000-10100\n\n" +
 			"Local development (plain HTTP):\n" +
 			"  devnat relay --dev --domain localhost --addr :8000",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if maxTTLSpec != "" {
+				d, err := time.ParseDuration(maxTTLSpec)
+				if err != nil {
+					return fmt.Errorf("invalid --max-ttl %q: %w", maxTTLSpec, err)
+				}
+				cfg.MaxTTL = d
+			}
+			srv, err := relay.New(cfg)
+			if err != nil {
+				return err
+			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return relay.New(cfg).Run(ctx)
+			return srv.Run(ctx)
 		},
 	}
 
@@ -34,5 +52,7 @@ func relayCmd() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.Token, "token", os.Getenv("DEVNAT_TOKEN"), "shared auth token (empty disables auth)")
 	cmd.Flags().StringVar(&cfg.Email, "email", os.Getenv("DEVNAT_EMAIL"), "ACME contact email for automatic TLS")
 	cmd.Flags().BoolVar(&cfg.Dev, "dev", false, "dev mode: plain HTTP, no TLS")
+	cmd.Flags().StringVar(&cfg.TCPPorts, "tcp-ports", os.Getenv("DEVNAT_TCP_PORTS"), "port range for raw TCP tunnels (e.g. 10000-10100; empty disables in prod)")
+	cmd.Flags().StringVar(&maxTTLSpec, "max-ttl", os.Getenv("DEVNAT_MAX_TTL"), "maximum tunnel duration (e.g. 24h; empty = unlimited)")
 	return cmd
 }

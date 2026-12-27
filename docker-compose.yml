@@ -16,6 +16,8 @@ services:
       DEVNAT_DOMAIN: ${DEVNAT_DOMAIN:?set DEVNAT_DOMAIN in .env}
       DEVNAT_EMAIL: ${DEVNAT_EMAIL:?set DEVNAT_EMAIL in .env}
       DEVNAT_TOKEN: ${DEVNAT_TOKEN:-}
+      DEVNAT_TCP_PORTS: ${DEVNAT_TCP_PORTS:-}
+      DEVNAT_MAX_TTL: ${DEVNAT_MAX_TTL:-}
       DEVNAT_CERT_DIR: /data/certmagic
     volumes:
       - certs:/data/certmagic

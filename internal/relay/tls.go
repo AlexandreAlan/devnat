@@ -26,7 +26,8 @@ func (s *Server) listenAndServeTLS(srv *http.Server) error {
 	cfg := certmagic.NewDefault()
 	cfg.OnDemand = &certmagic.OnDemandConfig{
 		DecisionFunc: func(ctx context.Context, name string) error {
-			if name == s.cfg.Domain || strings.HasSuffix(name, "."+s.cfg.Domain) {
+			n := strings.ToLower(name)
+			if n == s.domain || strings.HasSuffix(n, "."+s.domain) {
 				return nil
 			}
 			return fmt.Errorf("name %q not served by this relay", name)

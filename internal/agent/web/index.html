@@ -27,12 +27,42 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
     padding: 16px 24px;
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(34,197,94,.15); }
+  .meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+  .pub-url {
+    color: var(--accent);
+    text-decoration: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+  }
+  .pub-url:hover { text-decoration: underline; }
+  .copy-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--muted); }
+  .pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill.lock { color: var(--amber); border-color: rgba(245,158,11,.35); }
+  .pill.ttl { color: var(--accent); border-color: rgba(59,130,246,.35); }
   .target { color: var(--muted); font-size: 13px; }
   main { padding: 24px; max-width: 1100px; margin: 0 auto; }
   .stats { display: flex; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
@@ -56,8 +86,16 @@
 </head>
 <body>
   <header>
-    <div class="brand"><span class="dot"></span> DevNAT</div>
-    <div class="target" id="target"></div>
+    <div class="brand">
+      <span class="dot"></span> DevNAT
+      <span class="pill lock" id="pill-lock" style="display:none">protected</span>
+      <span class="pill ttl" id="pill-ttl" style="display:none"></span>
+    </div>
+    <div class="meta">
+      <a class="pub-url" id="pub-url" target="_blank" rel="noopener noreferrer" style="display:none"></a>
+      <button class="copy-btn" id="copy-btn" style="display:none" type="button">Copy</button>
+      <div class="target" id="target"></div>
+    </div>
   </header>
   <main>
     <div class="stats">
@@ -75,14 +113,61 @@
   </main>
 
 <script>
+let expiresAt = null;
+let currentPubUrl = '';
+
 function cls(s){ return s>=500?'s5':s>=400?'s4':s>=300?'s3':'s2'; }
 function fmtTime(t){ const d=new Date(t); return d.toLocaleTimeString(); }
+function fmtRemaining(ms){
+  if (ms <= 0) return 'expired';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `expires in ${h}h ${String(m).padStart(2,'0')}m`;
+  if (m > 0) return `expires in ${m}m ${String(sec).padStart(2,'0')}s`;
+  return `expires in ${sec}s`;
+}
+
+function updateTTL(){
+  const el = document.getElementById('pill-ttl');
+  if (!expiresAt) { el.style.display = 'none'; return; }
+  el.style.display = 'inline-block';
+  el.textContent = fmtRemaining(expiresAt.getTime() - Date.now());
+}
+
+document.getElementById('copy-btn').addEventListener('click', async () => {
+  if (!currentPubUrl) return;
+  try {
+    await navigator.clipboard.writeText(currentPubUrl);
+    const btn = document.getElementById('copy-btn');
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+  } catch(e){}
+});
 
 async function meta(){
-  try { const r=await fetch('/api/meta'); const m=await r.json(); document.getElementById('target').textContent='→ '+m.local; } catch(e){}
+  try {
+    const r = await fetch('/api/meta');
+    const m = await r.json();
+    document.getElementById('target').textContent = '→ ' + m.local;
+    if (m.url) {
+      currentPubUrl = m.url;
+      const a = document.getElementById('pub-url');
+      a.href = m.url;
+      a.textContent = m.url;
+      a.style.display = 'inline';
+      document.getElementById('copy-btn').style.display = 'inline-block';
+    }
+    document.getElementById('pill-lock').style.display = m.protected ? 'inline-block' : 'none';
+    expiresAt = m.expiresAt ? new Date(m.expiresAt) : null;
+    updateTTL();
+  } catch(e){}
 }
 
 async function tick(){
+  updateTTL();
+  if (!currentPubUrl) meta();
   let data=[];
   try { const r=await fetch('/api/requests'); data=await r.json()||[]; } catch(e){ return; }
   const rows=document.getElementById('rows');

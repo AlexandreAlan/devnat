@@ -5,12 +5,13 @@
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Expose any local service to the internet over a single outbound `:443` tunnel — no port forwarding, no firewall changes, no public IP.**
+**Expose any local HTTP or TCP service to the internet over a single outbound `:443` tunnel — no port forwarding, no firewall changes, no public IP.**
 
 DevNAT is a small, self-hostable reverse-tunnel built for developers who need to
-show work to a client *now*. You run a service locally, point DevNAT at it, and
-get a public HTTPS URL backed by your own relay. The agent dials **out** on port
-443, so it works behind NAT, CGNAT, dynamic IPs and corporate firewalls.
+show work to a client *now* or reach a local TCP service remotely. You run a
+service locally, point DevNAT at it, and get a public HTTPS URL (or public TCP
+port) backed by your own relay. The agent dials **out** on port 443, so it works
+behind NAT, CGNAT, dynamic IPs and corporate firewalls.
 
 ```
   Client browser            Relay (public, your VPS)        Agent (your machine)
@@ -39,6 +40,9 @@ get a public HTTPS URL backed by your own relay. The agent dials **out** on port
 | **Single static binary (agent + relay)** | Yes | Agent only | Agent only | Separate (`frpc`/`frps`) |
 | **Zero-config automatic HTTPS (TLS-ALPN-01)** | Yes | Yes | Yes | Manual / external proxy |
 | **Built-in local request inspector (`:4040`)** | Yes | Yes | No | Basic dashboard |
+| **Password-protected demo links (`--password`)** | Yes | Paid only | Access policy | Basic auth |
+| **Expiring tunnels (`--expires 2h`)** | Yes | No | No | No |
+| **Raw TCP tunnels (`devnat tcp`)** | Yes | Paid / limits | Requires client | Yes |
 | **No interstitial warning page** | Yes | Paid only | Yes | Yes |
 | **No DNS API tokens needed** | Yes (wildcard `A` only) | Yes | Requires CF DNS | Manual |
 
@@ -49,10 +53,17 @@ get a public HTTPS URL backed by your own relay. The agent dials **out** on port
 - **One outbound connection on 443** — traverses NAT/CGNAT without opening ports.
 - **Automatic HTTPS** — per-subdomain Let's Encrypt certificates issued on demand
   (TLS-ALPN-01), so you only need a wildcard DNS record, not DNS-API credentials.
+- **Password-protected links (`--password`)** — minimal dark-mode unlock screen
+  with `HttpOnly` HMAC cookies for browsers, plus HTTP Basic Auth for `curl`/APIs.
+- **Expiring tunnels (`--expires`)** — auto-close demo links after a TTL (e.g.
+  `30m`, `2h`), with optional relay-side `--max-ttl` enforcement.
+- **Raw TCP tunnels (`devnat tcp`)** — expose SSH, Postgres, Redis or any TCP
+  service over the same outbound `:443` multiplexed tunnel.
 - **Single static binary** — same binary is both `agent` and `relay`.
-- **Local request inspector** — built-in dashboard at `http://127.0.0.1:4040`.
-- **Self-host or shared** — run your own relay, or point everyone at one instance.
-- **Token auth** — gate who can open tunnels on your relay.
+- **Local request inspector** — built-in dark-mode dashboard at
+  `http://127.0.0.1:4040` showing live URL, copy button, TTL countdown, and traffic.
+- **Token auth** — constant-time shared secret verification gating who can open
+  tunnels on your relay.
 
 ---
 
@@ -73,6 +84,15 @@ Then start it:
 devnat relay --domain example.com --email you@example.com --token "$(openssl rand -hex 24)"
 ```
 
+To also allow raw TCP tunnels (`devnat tcp`), expose a port range:
+
+```bash
+devnat relay --domain example.com --email you@example.com \
+  --token "$(openssl rand -hex 24)" \
+  --tcp-ports 10000-10100 \
+  --max-ttl 24h
+```
+
 Or with Docker:
 
 ```bash
@@ -80,7 +100,7 @@ cp .env.example .env   # fill in DEVNAT_DOMAIN, DEVNAT_EMAIL, DEVNAT_TOKEN
 docker compose up -d --build
 ```
 
-### 2. Expose a local service (on the developer's machine)
+### 2. Expose a local HTTP service (on the developer's machine)
 
 ```bash
 devnat http 8080 --relay wss://example.com --token <same-token>
@@ -88,21 +108,39 @@ devnat http 8080 --relay wss://example.com --token <same-token>
 #  dashboard   http://127.0.0.1:4040
 ```
 
-Pick a friendly subdomain for a client demo:
+Pick a friendly subdomain, add a visitor password, and auto-expire the link:
 
 ```bash
-devnat http 3000 --subdomain acme-demo --relay wss://example.com --token <token>
-#  tunnel up   https://acme-demo.example.com  ->  http://127.0.0.1:3000
+devnat http 3000 \
+  --subdomain acme-demo \
+  --password "show-client" \
+  --expires 2h \
+  --relay wss://example.com --token <token>
+#  tunnel up   https://acme-demo.example.com  ->  http://127.0.0.1:3000  [protected, expires in 2h0m0s]
 ```
 
-Send the URL to your client. Stop the tunnel with `Ctrl-C`.
+Visitors in a browser see a password prompt; API/CLI clients can authenticate with
+HTTP Basic Auth (`curl -u :show-client https://acme-demo.example.com`).
+
+### 3. Expose a raw local TCP service (SSH, Postgres, Redis, etc.)
+
+```bash
+devnat tcp 5432 --expires 1h --relay wss://example.com --token <token>
+#  tunnel up   tcp://example.com:10000  ->  127.0.0.1:5432  [expires in 1h0m0s]
+
+# Connect from anywhere:
+psql -h example.com -p 10000 -U postgres
+```
+
+Stop any tunnel early with `Ctrl-C`.
 
 ---
 
 ## Try it locally (no domain, no TLS)
 
-Most browsers resolve `*.localhost` to `127.0.0.1`, so you can test the whole
-flow on one machine:
+Most browsers resolve `*.localhost` to `127.0.0.1`, so you can test both HTTP
+and TCP flows on one machine (in `--dev` mode, TCP tunnels automatically use an
+ephemeral port if `--tcp-ports` is omitted):
 
 ```bash
 # terminal 1 — relay in dev mode
@@ -111,19 +149,20 @@ devnat relay --dev --domain localhost --addr :8000
 # terminal 2 — something to expose
 python3 -m http.server 8080
 
-# terminal 3 — the tunnel
+# terminal 3 — HTTP tunnel (optional: --password demo --expires 15m)
 devnat http 8080 --relay ws://localhost:8000
 
-# then open the printed http://<sub>.localhost:8000 URL
+# or a raw TCP tunnel
+devnat tcp 5432 --relay ws://localhost:8000
 ```
 
 ---
 
 ## Configuration
 
-Every flag has an environment-variable equivalent.
+Every flag has an environment-variable equivalent where noted.
 
-### Relay
+### Relay (`devnat relay`)
 
 | Flag | Env | Default | Description |
 |------|-----|---------|-------------|
@@ -131,17 +170,30 @@ Every flag has an environment-variable equivalent.
 | `--addr` | `DEVNAT_ADDR` | `:443` | Listen address. |
 | `--email` | `DEVNAT_EMAIL` | — | ACME contact email for TLS. |
 | `--token` | `DEVNAT_TOKEN` | empty | Shared secret; empty = open relay. |
+| `--tcp-ports` | `DEVNAT_TCP_PORTS` | empty | Port range for raw TCP tunnels (e.g. `10000-10100`); empty disables TCP in prod. |
+| `--max-ttl` | `DEVNAT_MAX_TTL` | empty | Maximum tunnel lifetime (e.g. `24h`); empty = unlimited. |
 | `--dev` | — | `false` | Plain HTTP, no TLS (local testing). |
 | — | `DEVNAT_CERT_DIR` | platform default | Where certificates are stored. |
 
-### Agent
+### HTTP Agent (`devnat http [host:]port`)
 
 | Flag | Env | Default | Description |
 |------|-----|---------|-------------|
 | `--relay` | `DEVNAT_RELAY` | `wss://devnat.example.com` | Relay WebSocket URL. |
 | `--token` | `DEVNAT_TOKEN` | empty | Auth token for the relay. |
 | `--subdomain` | — | random | Requested subdomain. |
+| `--password` | `DEVNAT_PASSWORD` | empty | Require a password from visitors (browser gate + Basic Auth). |
+| `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
 | `--dashboard` | — | `127.0.0.1:4040` | Local inspector address (empty to disable). |
+
+### TCP Agent (`devnat tcp [host:]port`)
+
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `--relay` | `DEVNAT_RELAY` | `wss://devnat.example.com` | Relay WebSocket URL. |
+| `--token` | `DEVNAT_TOKEN` | empty | Auth token for the relay. |
+| `--remote-port` | — | `0` (auto) | Requested public TCP port on the relay. |
+| `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
 
 ---
 
@@ -155,6 +207,7 @@ no Go toolchain required.
 
 ```bash
 make build         # -> ./devnat
+make test          # go test -race ./...
 make run-relay-dev # build + run a local dev relay
 ```
 
@@ -167,24 +220,28 @@ Requires Go 1.26+.
 - The relay wants to own `:443`. If the host already runs Nginx for other sites,
   either give the relay its own host/IP, or front it with an Nginx `stream {}`
   block doing SNI passthrough to the relay container.
+- If you enable `--tcp-ports` (e.g. `10000-10100`), open that TCP range in your
+  VPS firewall.
 - With `network_mode: host`, container port mapping is ignored; the relay binds
-  `:443` directly on the host (the compose file adds `NET_BIND_SERVICE`).
+  `:443` (and any configured TCP range) directly on the host (the compose file
+  adds `NET_BIND_SERVICE`).
 - Certificates persist in the `certs` volume — don't wipe it between deploys or
   you'll re-issue on every restart and may hit Let's Encrypt rate limits.
 
 ## Security
 
 - Always set `--token` on a public relay; otherwise anyone can open tunnels.
-- Tunnelled traffic terminates TLS at the relay and travels to your machine over
-  the encrypted tunnel. The relay sees decrypted HTTP (it has to route by host),
-  so run relays you trust.
+- Leave `--tcp-ports` empty if you don't need raw TCP tunnels on a public relay.
+- Tunnelled HTTP traffic terminates TLS at the relay and travels to your machine
+  over the encrypted tunnel. The relay sees decrypted HTTP (it has to route by
+  host), so run relays you trust.
 - Never commit your `.env`.
 
 ## Roadmap
 
-- [ ] Password-protected links (`--password`) for client demos
-- [ ] Expiring tunnels (`--expires 2h`)
-- [ ] Raw TCP tunnels (databases, SSH), not just HTTP
+- [x] Password-protected links (`--password`) for client demos
+- [x] Expiring tunnels (`--expires 2h`)
+- [x] Raw TCP tunnels (databases, SSH), not just HTTP
 - [ ] Custom domains (`CNAME` to the relay)
 - [ ] Per-token reserved subdomains + a multi-user registry
 

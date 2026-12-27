@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log"
 	"net/http"
@@ -19,6 +21,13 @@ type reqRecord struct {
 	Path       string    `json:"path"`
 	Status     int       `json:"status"`
 	DurationMs int64     `json:"durationMs"`
+}
+
+type metaResponse struct {
+	URL       string     `json:"url,omitempty"`
+	Local     string     `json:"local"`
+	Protected bool       `json:"protected"`
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 }
 
 // inspector keeps a bounded, in-memory ring of recent requests for the
@@ -52,22 +61,40 @@ func (i *inspector) snapshot() []reqRecord {
 	return out
 }
 
-func (a *Agent) serveDashboard() {
+func (a *Agent) serveDashboard(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/requests", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(a.insp.snapshot())
 	})
 	mux.HandleFunc("/api/meta", func(w http.ResponseWriter, r *http.Request) {
+		pubURL, exp := a.getMeta()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"local": a.cfg.Local,
+		_ = json.NewEncoder(w).Encode(metaResponse{
+			URL:       pubURL,
+			Local:     a.cfg.Local,
+			Protected: a.cfg.Password != "",
+			ExpiresAt: exp,
 		})
 	})
 	if sub, err := fs.Sub(dashFS, "web"); err == nil {
 		mux.Handle("/", http.FileServer(http.FS(sub)))
 	}
-	if err := http.ListenAndServe(a.cfg.Dashboard, mux); err != nil {
+
+	srv := &http.Server{
+		Addr:              a.cfg.Dashboard,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Printf("dashboard stopped: %v", err)
 	}
 }

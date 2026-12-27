@@ -1,14 +1,21 @@
 package relay
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"sync"
+	"time"
 
 	"github.com/xtaci/smux"
 )
 
 type tunnelEntry struct {
-	subdomain string
-	session   *smux.Session
+	subdomain    string
+	session      *smux.Session
+	hasPassword  bool
+	passwordHash [32]byte
+	cookieSecret [32]byte
+	expiresAt    time.Time
 }
 
 // registry maps active subdomains to their agent multiplexer sessions.
@@ -23,13 +30,22 @@ func newRegistry() *registry {
 
 // reserve claims a subdomain before the session is ready. It returns false if
 // the subdomain is already taken.
-func (r *registry) reserve(sub string) bool {
+func (r *registry) reserve(sub, password string, expiresAt time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.tunnels[sub]; exists {
 		return false
 	}
-	r.tunnels[sub] = &tunnelEntry{subdomain: sub}
+	entry := &tunnelEntry{
+		subdomain: sub,
+		expiresAt: expiresAt,
+	}
+	if password != "" {
+		entry.hasPassword = true
+		entry.passwordHash = sha256.Sum256([]byte(password))
+		_, _ = rand.Read(entry.cookieSecret[:])
+	}
+	r.tunnels[sub] = entry
 	return true
 }
 
@@ -48,15 +64,19 @@ func (r *registry) remove(sub string) {
 	delete(r.tunnels, sub)
 }
 
-// session returns the live session for a subdomain, if one is bound.
-func (r *registry) session(sub string) (*smux.Session, bool) {
+// get returns the live tunnel entry for a subdomain, if one is bound and not
+// expired.
+func (r *registry) get(sub string) (*tunnelEntry, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	t, ok := r.tunnels[sub]
 	if !ok || t.session == nil {
 		return nil, false
 	}
-	return t.session, true
+	if !t.expiresAt.IsZero() && time.Now().After(t.expiresAt) {
+		return nil, false
+	}
+	return t, true
 }
 
 func (r *registry) count() int {

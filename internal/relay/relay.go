@@ -22,34 +22,56 @@ import (
 
 // Config configures the relay gateway.
 type Config struct {
-	Addr   string // listen address, e.g. ":443" or ":8000"
-	Domain string // public base domain, e.g. "devnat.example.com"
-	Token  string // shared secret; empty disables auth
-	Email  string // ACME contact email (used when TLS is enabled)
-	Dev    bool   // dev mode: plain HTTP, no TLS
+	Addr     string        // listen address, e.g. ":443" or ":8000"
+	Domain   string        // public base domain, e.g. "devnat.example.com"
+	Token    string        // shared secret; empty disables auth
+	Email    string        // ACME contact email (used when TLS is enabled)
+	Dev      bool          // dev mode: plain HTTP, no TLS
+	TCPPorts string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
+	MaxTTL   time.Duration // optional maximum tunnel lifetime (0 = unlimited)
 }
 
 // Server is the public relay/gateway.
 type Server struct {
 	cfg      Config
+	domain   string
 	registry *registry
+	tcpPool  *tcpPool
 }
 
-// New builds a relay server.
-func New(cfg Config) *Server {
-	return &Server{cfg: cfg, registry: newRegistry()}
+// New validates the configuration and builds a relay server.
+func New(cfg Config) (*Server, error) {
+	pool, err := newTCPPool(cfg.TCPPorts)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.MaxTTL < 0 {
+		return nil, errors.New("relay: --max-ttl must be non-negative")
+	}
+	return &Server{
+		cfg:      cfg,
+		domain:   strings.ToLower(strings.TrimSpace(cfg.Domain)),
+		registry: newRegistry(),
+		tcpPool:  pool,
+	}, nil
+}
+
+// ServeHTTP implements http.Handler, routing agent registrations, landing
+// requests, and subdomain visitor traffic.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handle(w, r)
 }
 
 // Run starts the relay and blocks until the context is cancelled or the
 // listener fails.
 func (s *Server) Run(ctx context.Context) error {
-	if strings.TrimSpace(s.cfg.Domain) == "" {
+	if s.domain == "" {
 		return errors.New("relay: --domain is required (e.g. devnat.example.com)")
 	}
 
 	srv := &http.Server{
 		Addr:              s.cfg.Addr,
-		Handler:           http.HandlerFunc(s.handle),
+		Handler:           s,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -64,7 +86,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.cfg.Dev {
 		scheme = "http"
 	}
-	log.Printf("relay: %s://*.%s listening on %s (dev=%v)", scheme, s.cfg.Domain, s.cfg.Addr, s.cfg.Dev)
+	log.Printf("relay: %s://*.%s listening on %s (dev=%v, tcp=%q)", scheme, s.domain, s.cfg.Addr, s.cfg.Dev, s.cfg.TCPPorts)
 
 	var err error
 	if s.cfg.Dev {
@@ -116,31 +138,83 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.Token != "" && req.Token != s.cfg.Token {
+	if s.cfg.Token != "" && !constantTimeEqual(req.Token, s.cfg.Token) {
 		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "invalid token"})
 		c.Close(websocket.StatusPolicyViolation, "invalid token")
 		return
 	}
 
-	sub := normalizeSub(req.Subdomain)
-	if sub == "" {
-		sub = randomSub()
+	expiresAt, err := s.resolveExpiry(req.ExpiresSec)
+	if err != nil {
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+		c.Close(websocket.StatusPolicyViolation, err.Error())
+		return
 	}
 
-	if !s.registry.reserve(sub) {
-		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "subdomain in use: " + sub})
-		c.Close(websocket.StatusPolicyViolation, "subdomain in use")
-		return
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = tunnel.ModeHTTP
+	}
+
+	switch mode {
+	case tunnel.ModeHTTP:
+		s.handleHTTPAgent(ctx, c, req, expiresAt)
+	case tunnel.ModeTCP:
+		s.handleTCPAgent(ctx, c, req, expiresAt)
+	default:
+		msg := fmt.Sprintf("unsupported tunnel mode: %q", req.Mode)
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+		c.Close(websocket.StatusPolicyViolation, msg)
+	}
+}
+
+func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, expiresAt time.Time) {
+	var sub string
+	if strings.TrimSpace(req.Subdomain) != "" {
+		sub = normalizeSub(req.Subdomain)
+		if sub == "" {
+			msg := "invalid or reserved subdomain: " + req.Subdomain
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
+		if !s.registry.reserve(sub, req.Password, expiresAt) {
+			msg := "subdomain in use: " + sub
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
+	} else {
+		reserved := false
+		for range 5 {
+			sub = randomSub()
+			if s.registry.reserve(sub, req.Password, expiresAt) {
+				reserved = true
+				break
+			}
+		}
+		if !reserved {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "failed to allocate subdomain"})
+			c.Close(websocket.StatusInternalError, "subdomain allocation failed")
+			return
+		}
 	}
 	defer s.registry.remove(sub)
 
+	pubURL := s.publicURL(sub)
+	resp := tunnel.RegisterResponse{
+		OK:        true,
+		Mode:      tunnel.ModeHTTP,
+		URL:       pubURL,
+		Subdomain: sub,
+	}
+	if !expiresAt.IsZero() {
+		resp.ExpiresAt = &expiresAt
+	}
+
 	// Confirm registration before the binary multiplexer takes over the
 	// connection (the JSON handshake must complete first).
-	if err := wsjson.Write(ctx, c, tunnel.RegisterResponse{
-		OK:        true,
-		URL:       s.publicURL(sub),
-		Subdomain: sub,
-	}); err != nil {
+	if err := wsjson.Write(ctx, c, resp); err != nil {
 		c.Close(websocket.StatusInternalError, "register write failed")
 		return
 	}
@@ -154,8 +228,16 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	defer sess.Close()
 	s.registry.bind(sub, sess)
 
-	log.Printf("relay: tunnel opened  %s", s.publicURL(sub))
-	defer log.Printf("relay: tunnel closed  %s", s.publicURL(sub))
+	if !expiresAt.IsZero() {
+		timer := time.AfterFunc(time.Until(expiresAt), func() {
+			log.Printf("relay: tunnel expired %s", pubURL)
+			_ = sess.Close()
+		})
+		defer timer.Stop()
+	}
+
+	log.Printf("relay: tunnel opened  %s (protected=%v)", pubURL, req.Password != "")
+	defer log.Printf("relay: tunnel closed  %s", pubURL)
 
 	// The agent does not open streams toward the relay; AcceptStream blocks
 	// until the session dies, which is our signal to clean up.
@@ -166,13 +248,88 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, expiresAt time.Time) {
+	ln, port, err := s.tcpPool.listen(req.RemotePort, s.cfg.Dev)
+	if err != nil {
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+		c.Close(websocket.StatusPolicyViolation, err.Error())
+		return
+	}
+	defer ln.Close()
+	defer s.tcpPool.release(port)
+
+	pubURL := fmt.Sprintf("tcp://%s:%d", s.domain, port)
+	resp := tunnel.RegisterResponse{
+		OK:   true,
+		Mode: tunnel.ModeTCP,
+		URL:  pubURL,
+		Port: port,
+	}
+	if !expiresAt.IsZero() {
+		resp.ExpiresAt = &expiresAt
+	}
+
+	if err := wsjson.Write(ctx, c, resp); err != nil {
+		c.Close(websocket.StatusInternalError, "register write failed")
+		return
+	}
+
+	nc := tunnel.NetConn(context.Background(), c)
+	sess, err := smux.Client(nc, tunnel.SmuxConfig())
+	if err != nil {
+		c.Close(websocket.StatusInternalError, "mux init failed")
+		return
+	}
+	defer sess.Close()
+
+	if !expiresAt.IsZero() {
+		timer := time.AfterFunc(time.Until(expiresAt), func() {
+			log.Printf("relay: tunnel expired %s", pubURL)
+			_ = ln.Close()
+			_ = sess.Close()
+		})
+		defer timer.Stop()
+	}
+
+	log.Printf("relay: tunnel opened  %s", pubURL)
+	defer log.Printf("relay: tunnel closed  %s", pubURL)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(visitor net.Conn) {
+				stream, err := sess.OpenStream()
+				if err != nil {
+					_ = visitor.Close()
+					return
+				}
+				pipeConns(stream, visitor)
+			}(conn)
+		}
+	}()
+
+	for {
+		if _, err := sess.AcceptStream(); err != nil {
+			return
+		}
+	}
+}
+
 func (s *Server) handleVisitor(w http.ResponseWriter, r *http.Request, sub string) {
-	sess, ok := s.registry.session(sub)
+	entry, ok := s.registry.get(sub)
 	if !ok {
 		http.Error(w, fmt.Sprintf("devnat: no active tunnel for %q", sub), http.StatusNotFound)
 		return
 	}
 
+	if !s.checkVisitorAuth(w, r, entry) {
+		return
+	}
+
+	sess := entry.session
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
@@ -200,7 +357,24 @@ func (s *Server) handleVisitor(w http.ResponseWriter, r *http.Request, sub strin
 
 func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	fmt.Fprintf(w, "DevNAT relay online — %d active tunnel(s).\n", s.registry.count())
+	httpCount := s.registry.count()
+	tcpCount := s.tcpPool.count()
+	fmt.Fprintf(w, "DevNAT relay online — %d active tunnel(s) (%d HTTP, %d TCP).\n",
+		httpCount+tcpCount, httpCount, tcpCount)
+}
+
+func (s *Server) resolveExpiry(expiresSec int64) (time.Time, error) {
+	if expiresSec < 0 {
+		return time.Time{}, errors.New("expires_sec must be non-negative")
+	}
+	ttl := time.Duration(expiresSec) * time.Second
+	if s.cfg.MaxTTL > 0 && (ttl == 0 || ttl > s.cfg.MaxTTL) {
+		ttl = s.cfg.MaxTTL
+	}
+	if ttl == 0 {
+		return time.Time{}, nil
+	}
+	return time.Now().Add(ttl).UTC(), nil
 }
 
 func (s *Server) publicURL(sub string) string {
@@ -208,20 +382,21 @@ func (s *Server) publicURL(sub string) string {
 	if s.cfg.Dev {
 		scheme = "http"
 	}
-	hostport := s.cfg.Domain
+	hostport := s.domain
 	if _, port, err := net.SplitHostPort(s.cfg.Addr); err == nil && port != "" {
 		if (s.cfg.Dev && port != "80") || (!s.cfg.Dev && port != "443") {
-			hostport = s.cfg.Domain + ":" + port
+			hostport = s.domain + ":" + port
 		}
 	}
 	return fmt.Sprintf("%s://%s.%s", scheme, sub, hostport)
 }
 
 func (s *Server) subdomain(host string) string {
-	if host == s.cfg.Domain {
+	host = strings.ToLower(host)
+	if host == s.domain {
 		return ""
 	}
-	suffix := "." + s.cfg.Domain
+	suffix := "." + s.domain
 	if strings.HasSuffix(host, suffix) {
 		return strings.TrimSuffix(host, suffix)
 	}

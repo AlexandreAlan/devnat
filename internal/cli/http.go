@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,6 +19,8 @@ func httpCmd() *cobra.Command {
 		relayURL  string
 		token     string
 		subdomain string
+		password  string
+		expires   time.Duration
 		dashboard string
 	)
 
@@ -27,8 +30,8 @@ func httpCmd() *cobra.Command {
 		Long: "Expose a local HTTP service through the relay.\n\n" +
 			"Examples:\n" +
 			"  devnat http 8080\n" +
-			"  devnat http localhost:3000 --subdomain demo\n" +
-			"  devnat http http://127.0.0.1:5000 --relay wss://devnat.example.com",
+			"  devnat http localhost:3000 --subdomain demo --password secret\n" +
+			"  devnat http 3000 --expires 2h --relay wss://devnat.example.com",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			local, err := normalizeLocal(args[0])
@@ -40,6 +43,8 @@ func httpCmd() *cobra.Command {
 				Local:     local,
 				Token:     token,
 				Subdomain: subdomain,
+				Password:  password,
+				Expires:   expires,
 				Dashboard: dashboard,
 			})
 			if err != nil {
@@ -54,6 +59,8 @@ func httpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&relayURL, "relay", envOr("DEVNAT_RELAY", "wss://devnat.example.com"), "relay WebSocket URL")
 	cmd.Flags().StringVar(&token, "token", os.Getenv("DEVNAT_TOKEN"), "auth token for the relay")
 	cmd.Flags().StringVar(&subdomain, "subdomain", "", "requested subdomain (random if empty)")
+	cmd.Flags().StringVar(&password, "password", os.Getenv("DEVNAT_PASSWORD"), "require a password for visitors")
+	cmd.Flags().DurationVar(&expires, "expires", 0, "automatically close the tunnel after this duration (e.g. 30m, 2h)")
 	cmd.Flags().StringVar(&dashboard, "dashboard", "127.0.0.1:4040", "local dashboard address (empty to disable)")
 	return cmd
 }
