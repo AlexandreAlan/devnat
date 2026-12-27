@@ -19,6 +19,7 @@ services:
       DEVNAT_TCP_PORTS: ${DEVNAT_TCP_PORTS:-}
       DEVNAT_MAX_TTL: ${DEVNAT_MAX_TTL:-}
       DEVNAT_MAX_TUNNELS: ${DEVNAT_MAX_TUNNELS:-0}
+      DEVNAT_ALLOW_CUSTOM_DOMAINS: ${DEVNAT_ALLOW_CUSTOM_DOMAINS:-false}
       DEVNAT_CERT_DIR: /data/certmagic
     volumes:
       - certs:/data/certmagic

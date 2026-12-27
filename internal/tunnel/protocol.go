@@ -16,21 +16,23 @@ const (
 // handshake, as a single JSON text message, before the multiplexed binary
 // stream takes over the connection.
 type RegisterRequest struct {
-	Token      string `json:"token"`
-	Mode       string `json:"mode,omitempty"`
-	Subdomain  string `json:"subdomain,omitempty"`
-	Password   string `json:"password,omitempty"`
-	ExpiresSec int64  `json:"expires_sec,omitempty"`
-	RemotePort int    `json:"remote_port,omitempty"`
+	Token        string `json:"token"`
+	Mode         string `json:"mode,omitempty"`
+	Subdomain    string `json:"subdomain,omitempty"`
+	CustomDomain string `json:"custom_domain,omitempty"`
+	Password     string `json:"password,omitempty"`
+	ExpiresSec   int64  `json:"expires_sec,omitempty"`
+	RemotePort   int    `json:"remote_port,omitempty"`
 }
 
 // RegisterResponse is the relay's reply to a RegisterRequest.
 type RegisterResponse struct {
-	OK        bool       `json:"ok"`
-	Mode      string     `json:"mode,omitempty"`
-	URL       string     `json:"url,omitempty"`
-	Subdomain string     `json:"subdomain,omitempty"`
-	Port      int        `json:"port,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	OK           bool       `json:"ok"`
+	Mode         string     `json:"mode,omitempty"`
+	URL          string     `json:"url,omitempty"`
+	Subdomain    string     `json:"subdomain,omitempty"`
+	CustomDomain string     `json:"custom_domain,omitempty"`
+	Port         int        `json:"port,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	Error        string     `json:"error,omitempty"`
 }

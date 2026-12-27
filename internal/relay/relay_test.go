@@ -182,3 +182,87 @@ func TestAuthLimiterWindowAndReset(t *testing.T) {
 	}
 }
 
+func TestNormalizeCustomDomain(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"demo.client.com", "demo.client.com"},
+		{"  APP.Cliente-01.com.br. ", "app.cliente-01.com.br"},
+	}
+	for _, tc := range valid {
+		got, err := normalizeCustomDomain(tc.in, "relay.example.com")
+		if err != nil || got != tc.want {
+			t.Errorf("normalizeCustomDomain(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"localhost",
+		"127.0.0.1",
+		"2001:db8::1",
+		"-bad.example.com",
+		"bad-.example.com",
+		"bad_char.example.com",
+		"foo.123",
+		"relay.example.com",
+		"sub.relay.example.com",
+	}
+	for _, bad := range invalid {
+		if got, err := normalizeCustomDomain(bad, "relay.example.com"); err == nil {
+			t.Errorf("normalizeCustomDomain(%q) expected error, got %q", bad, got)
+		}
+	}
+}
+
+func TestAllowCustomDomainsRequiresTokenInProd(t *testing.T) {
+	if _, err := New(Config{
+		Domain:             "relay.example.com",
+		AllowCustomDomains: true,
+		Dev:                false,
+	}); err == nil {
+		t.Fatal("expected error when AllowCustomDomains=true without Token in prod")
+	}
+}
+
+func TestAllowTLSNameOnDemandGuard(t *testing.T) {
+	srv, err := New(Config{
+		Domain:             "relay.example.com",
+		Token:              "secret",
+		AllowCustomDomains: true,
+		Dev:                false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Base domain and its subdomains always allowed.
+	if err := srv.allowTLSName("relay.example.com"); err != nil {
+		t.Fatalf("apex rejected: %v", err)
+	}
+	if err := srv.allowTLSName("demo.relay.example.com"); err != nil {
+		t.Fatalf("subdomain rejected: %v", err)
+	}
+
+	// Unregistered external domain must be rejected (prevents ACME abuse).
+	if err := srv.allowTLSName("demo.client.com"); err == nil {
+		t.Fatal("expected unregistered custom domain to be rejected")
+	}
+
+	// Once reserved by an authenticated agent, ACME issuance is allowed.
+	if !srv.registry.reserveCustom("demo.client.com", "", time.Time{}) {
+		t.Fatal("reserveCustom failed")
+	}
+	if err := srv.allowTLSName("DEMO.CLIENT.COM."); err != nil {
+		t.Fatalf("registered custom domain rejected: %v", err)
+	}
+
+	// After tunnel closes, ACME issuance is rejected again.
+	srv.registry.removeCustom("demo.client.com")
+	if err := srv.allowTLSName("demo.client.com"); err == nil {
+		t.Fatal("expected removed custom domain to be rejected")
+	}
+}
+
+

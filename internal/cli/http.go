@@ -16,13 +16,14 @@ import (
 
 func httpCmd() *cobra.Command {
 	var (
-		relayURL  string
-		token     string
-		subdomain string
-		password  string
-		expires   time.Duration
-		dashboard string
-		reconnect bool
+		relayURL     string
+		token        string
+		subdomain    string
+		customDomain string
+		password     string
+		expires      time.Duration
+		dashboard    string
+		reconnect    bool
 	)
 
 	cmd := &cobra.Command{
@@ -32,7 +33,7 @@ func httpCmd() *cobra.Command {
 			"Examples:\n" +
 			"  devnat http 8080\n" +
 			"  devnat http localhost:3000 --subdomain demo --password secret\n" +
-			"  devnat http 3000 --expires 2h --relay wss://devnat.example.com",
+			"  devnat http 3000 --domain demo.client.com --expires 2h --relay wss://devnat.example.com",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			local, err := normalizeLocal(args[0])
@@ -40,14 +41,15 @@ func httpCmd() *cobra.Command {
 				return err
 			}
 			a, err := agent.New(agent.Config{
-				Relay:     relayURL,
-				Local:     local,
-				Token:     token,
-				Subdomain: subdomain,
-				Password:  password,
-				Expires:   expires,
-				Dashboard: dashboard,
-				Reconnect: reconnect,
+				Relay:        relayURL,
+				Local:        local,
+				Token:        token,
+				Subdomain:    subdomain,
+				CustomDomain: customDomain,
+				Password:     password,
+				Expires:      expires,
+				Dashboard:    dashboard,
+				Reconnect:    reconnect,
 			})
 			if err != nil {
 				return err
@@ -61,6 +63,7 @@ func httpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&relayURL, "relay", envOr("DEVNAT_RELAY", "wss://devnat.example.com"), "relay WebSocket URL")
 	cmd.Flags().StringVar(&token, "token", os.Getenv("DEVNAT_TOKEN"), "auth token for the relay")
 	cmd.Flags().StringVar(&subdomain, "subdomain", "", "requested subdomain (random if empty)")
+	cmd.Flags().StringVar(&customDomain, "domain", "", "custom FQDN CNAME'd to the relay (mutually exclusive with --subdomain)")
 	cmd.Flags().StringVar(&password, "password", os.Getenv("DEVNAT_PASSWORD"), "require a password for visitors")
 	cmd.Flags().DurationVar(&expires, "expires", 0, "automatically close the tunnel after this duration (e.g. 30m, 2h)")
 	cmd.Flags().StringVar(&dashboard, "dashboard", "127.0.0.1:4040", "local dashboard address (empty to disable)")

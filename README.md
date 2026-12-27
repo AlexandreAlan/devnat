@@ -43,6 +43,7 @@ behind NAT, CGNAT, dynamic IPs and corporate firewalls.
 | **Password-protected demo links (`--password`)** | Yes | Paid only | Access policy | Basic auth |
 | **Expiring tunnels (`--expires 2h`)** | Yes | No | No | No |
 | **Raw TCP tunnels (`devnat tcp`)** | Yes | Paid / limits | Requires client | Yes |
+| **Custom domains (`CNAME` + auto HTTPS)** | Yes | Paid only | Requires CF DNS | Manual |
 | **No interstitial warning page** | Yes | Paid only | Yes | Yes |
 | **No DNS API tokens needed** | Yes (wildcard `A` only) | Yes | Requires CF DNS | Manual |
 
@@ -51,10 +52,14 @@ behind NAT, CGNAT, dynamic IPs and corporate firewalls.
 ## Features
 
 - **One outbound connection on 443** — traverses NAT/CGNAT without opening ports.
-- **Automatic HTTPS** — per-subdomain Let's Encrypt certificates issued on demand
-  (TLS-ALPN-01), so you only need a wildcard DNS record, not DNS-API credentials.
+- **Automatic HTTPS** — per-subdomain and custom-domain Let's Encrypt
+  certificates issued on demand (TLS-ALPN-01), so you only need DNS records,
+  not DNS-API credentials.
+- **Custom domains (`--domain`)** — point any `CNAME` (`demo.client.com →
+  example.com`) at your relay and get automatic HTTPS; certificates are issued
+  **only** for domains actively registered by an authenticated agent.
 - **Auto-reconnect with backoff** — survives Wi-Fi switches and relay restarts,
-  reclaiming the same subdomain/port and preserving remaining `--expires` TTL.
+  reclaiming the same subdomain/domain/port and preserving remaining `--expires` TTL.
 - **Password-protected links (`--password`)** — minimal dark-mode unlock screen
   with `HttpOnly` HMAC cookies for browsers, HTTP Basic Auth for `curl`/APIs,
   and per-IP brute-force rate limiting (`429 Too Many Requests`).
@@ -89,12 +94,13 @@ Then start it:
 devnat relay --domain example.com --email you@example.com --token "$(openssl rand -hex 24)"
 ```
 
-To also allow raw TCP tunnels (`devnat tcp`), expose a port range:
+To also allow raw TCP tunnels (`devnat tcp`) and custom CNAME domains (`--domain`):
 
 ```bash
 devnat relay --domain example.com --email you@example.com \
   --token "$(openssl rand -hex 24)" \
   --tcp-ports 10000-10100 \
+  --allow-custom-domains \
   --max-ttl 24h \
   --max-tunnels 50
 ```
@@ -125,8 +131,15 @@ devnat http 3000 \
 #  tunnel up   https://acme-demo.example.com  ->  http://127.0.0.1:3000  [protected, expires in 2h0m0s]
 ```
 
-Visitors in a browser see a password prompt; API/CLI clients can authenticate with
-HTTP Basic Auth (`curl -u :show-client https://acme-demo.example.com`).
+Or use a custom domain (`CNAME demo.client.com -> example.com`):
+
+```bash
+devnat http 3000 --domain demo.client.com --relay wss://example.com --token <token>
+#  tunnel up   https://demo.client.com  ->  http://127.0.0.1:3000
+```
+
+Visitors in a browser see a password prompt when `--password` is set; API/CLI
+clients can authenticate with HTTP Basic Auth (`curl -u :show-client https://acme-demo.example.com`).
 
 ### 3. Expose a raw local TCP service (SSH, Postgres, Redis, etc.)
 
@@ -177,6 +190,7 @@ Every flag has an environment-variable equivalent where noted.
 | `--email` | `DEVNAT_EMAIL` | — | ACME contact email for TLS. |
 | `--token` | `DEVNAT_TOKEN` | empty | Shared secret; empty = open relay. |
 | `--tcp-ports` | `DEVNAT_TCP_PORTS` | empty | Port range for raw TCP tunnels (e.g. `10000-10100`); empty disables TCP in prod. |
+| `--allow-custom-domains` | `DEVNAT_ALLOW_CUSTOM_DOMAINS` | `false` | Allow custom CNAME domains with on-demand TLS (requires `--token` in prod). |
 | `--max-ttl` | `DEVNAT_MAX_TTL` | empty | Maximum tunnel lifetime (e.g. `24h`); empty = unlimited. |
 | `--max-tunnels` | `DEVNAT_MAX_TUNNELS` | `0` | Maximum concurrent active tunnels (`0` = unlimited). |
 | `--dev` | — | `false` | Plain HTTP, no TLS (local testing). |
@@ -188,7 +202,8 @@ Every flag has an environment-variable equivalent where noted.
 |------|-----|---------|-------------|
 | `--relay` | `DEVNAT_RELAY` | `wss://devnat.example.com` | Relay WebSocket URL. |
 | `--token` | `DEVNAT_TOKEN` | empty | Auth token for the relay. |
-| `--subdomain` | — | random | Requested subdomain. |
+| `--subdomain` | — | random | Requested subdomain under the relay's base domain. |
+| `--domain` | — | empty | Custom FQDN `CNAME`'d to the relay (mutually exclusive with `--subdomain`). |
 | `--password` | `DEVNAT_PASSWORD` | empty | Require a password from visitors (browser gate + Basic Auth). |
 | `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
 | `--dashboard` | — | `127.0.0.1:4040` | Local inspector address (empty to disable). |
@@ -240,6 +255,8 @@ Requires Go 1.26+.
 ## Security
 
 - Always set `--token` on a public relay; otherwise anyone can open tunnels.
+- `--allow-custom-domains` requires `--token` in production and only authorizes
+  ACME certificate issuance while a tunnel for that domain is actively open.
 - Leave `--tcp-ports` empty if you don't need raw TCP tunnels on a public relay.
 - Tunnelled HTTP traffic terminates TLS at the relay and travels to your machine
   over the encrypted tunnel. The relay sees decrypted HTTP (it has to route by
@@ -251,7 +268,7 @@ Requires Go 1.26+.
 - [x] Password-protected links (`--password`) for client demos
 - [x] Expiring tunnels (`--expires 2h`)
 - [x] Raw TCP tunnels (databases, SSH), not just HTTP
-- [ ] Custom domains (`CNAME` to the relay)
+- [x] Custom domains (`CNAME` to the relay)
 - [ ] Per-token reserved subdomains + a multi-user registry
 
 ## License

@@ -30,6 +30,7 @@ type Config struct {
 	Local             string                        // local target, e.g. http://127.0.0.1:8080
 	Token             string
 	Subdomain         string                        // requested subdomain (random if empty)
+	CustomDomain      string                        // optional custom FQDN CNAME'd to the relay
 	Password          string                        // optional password required by visitors
 	Expires           time.Duration                 // optional tunnel lifetime (0 = no expiry)
 	Dashboard         string                        // local dashboard address; empty disables it
@@ -57,6 +58,9 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil || lu.Host == "" {
 		return nil, fmt.Errorf("invalid local target %q", cfg.Local)
 	}
+	if strings.TrimSpace(cfg.Subdomain) != "" && strings.TrimSpace(cfg.CustomDomain) != "" {
+		return nil, errors.New("cannot use both --subdomain and --domain")
+	}
 	if cfg.Expires < 0 || (cfg.Expires > 0 && cfg.Expires < time.Second) {
 		return nil, fmt.Errorf("invalid --expires %v (must be 0 or at least 1s)", cfg.Expires)
 	}
@@ -74,6 +78,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	bo := newBackoff(a.cfg.ReconnectMinDelay, a.cfg.ReconnectMaxDelay)
 	desiredSub := a.cfg.Subdomain
+	desiredCustom := a.cfg.CustomDomain
 	var deadline time.Time
 	hasConnected := false
 
@@ -91,10 +96,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 
 		start := time.Now()
-		reg, expired, err := a.runOnce(ctx, desiredSub, expiresSec, hasConnected)
+		reg, expired, err := a.runOnce(ctx, desiredSub, desiredCustom, expiresSec, hasConnected)
 		a.setConnected(false)
 
-		if reg.Subdomain != "" {
+		if reg.CustomDomain != "" {
+			desiredCustom = reg.CustomDomain
+			hasConnected = true
+		} else if reg.Subdomain != "" {
 			desiredSub = reg.Subdomain
 			hasConnected = true
 		}
@@ -120,7 +128,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) runOnce(ctx context.Context, subdomain string, expiresSec int64, reconnecting bool) (tunnel.RegisterResponse, bool, error) {
+func (a *Agent) runOnce(ctx context.Context, subdomain, customDomain string, expiresSec int64, reconnecting bool) (tunnel.RegisterResponse, bool, error) {
 	wsURL := strings.TrimRight(a.cfg.Relay, "/") + tunnel.TunnelPath
 	c, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
@@ -128,11 +136,12 @@ func (a *Agent) runOnce(ctx context.Context, subdomain string, expiresSec int64,
 	}
 
 	if err := wsjson.Write(ctx, c, tunnel.RegisterRequest{
-		Token:      a.cfg.Token,
-		Mode:       tunnel.ModeHTTP,
-		Subdomain:  subdomain,
-		Password:   a.cfg.Password,
-		ExpiresSec: expiresSec,
+		Token:        a.cfg.Token,
+		Mode:         tunnel.ModeHTTP,
+		Subdomain:    subdomain,
+		CustomDomain: customDomain,
+		Password:     a.cfg.Password,
+		ExpiresSec:   expiresSec,
 	}); err != nil {
 		c.Close(websocket.StatusInternalError, "register write")
 		return tunnel.RegisterResponse{}, false, fmt.Errorf("register: %w", err)

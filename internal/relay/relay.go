@@ -22,16 +22,17 @@ import (
 
 // Config configures the relay gateway.
 type Config struct {
-	Addr            string        // listen address, e.g. ":443" or ":8000"
-	Domain          string        // public base domain, e.g. "devnat.example.com"
-	Token           string        // shared secret; empty disables auth
-	Email           string        // ACME contact email (used when TLS is enabled)
-	Dev             bool          // dev mode: plain HTTP, no TLS
-	TCPPorts        string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
-	MaxTTL          time.Duration // optional maximum tunnel lifetime (0 = unlimited)
-	MaxTunnels      int           // optional cap on total active tunnels (0 = unlimited)
-	AuthMaxFailures int           // failed password attempts allowed per window (default 10)
-	AuthWindow      time.Duration // password rate-limit window (default 1m)
+	Addr               string        // listen address, e.g. ":443" or ":8000"
+	Domain             string        // public base domain, e.g. "devnat.example.com"
+	Token              string        // shared secret; empty disables auth
+	Email              string        // ACME contact email (used when TLS is enabled)
+	Dev                bool          // dev mode: plain HTTP, no TLS
+	TCPPorts           string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
+	MaxTTL             time.Duration // optional maximum tunnel lifetime (0 = unlimited)
+	MaxTunnels         int           // optional cap on total active tunnels (0 = unlimited)
+	AllowCustomDomains bool          // allow CNAME custom domains with on-demand TLS (requires Token in prod)
+	AuthMaxFailures    int           // failed password attempts allowed per window (default 10)
+	AuthWindow         time.Duration // password rate-limit window (default 1m)
 }
 
 // Server is the public relay/gateway.
@@ -54,6 +55,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxTunnels < 0 {
 		return nil, errors.New("relay: --max-tunnels must be non-negative")
+	}
+	if cfg.AllowCustomDomains && !cfg.Dev && strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("relay: --allow-custom-domains requires --token in production")
 	}
 	return &Server{
 		cfg:       cfg,
@@ -101,7 +105,8 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.cfg.Dev {
 		scheme = "http"
 	}
-	log.Printf("relay: %s://*.%s listening on %s (dev=%v, tcp=%q)", scheme, s.domain, s.cfg.Addr, s.cfg.Dev, s.cfg.TCPPorts)
+	log.Printf("relay: %s://*.%s listening on %s (dev=%v, tcp=%q, customDomains=%v)",
+		scheme, s.domain, s.cfg.Addr, s.cfg.Dev, s.cfg.TCPPorts, s.cfg.AllowCustomDomains)
 
 	var err error
 	if s.cfg.Dev {
@@ -116,10 +121,27 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
-	sub := s.subdomain(hostname(r.Host))
+	host := strings.ToLower(strings.TrimSuffix(hostname(r.Host), "."))
 
-	// Apex domain: agent registration endpoint or landing page.
-	if sub == "" {
+	// Subdomain under base domain.
+	if sub := s.subdomain(host); sub != "" {
+		entry, ok := s.registry.get(sub)
+		if !ok {
+			http.Error(w, fmt.Sprintf("devnat: no active tunnel for %q", sub), http.StatusNotFound)
+			return
+		}
+		s.serveVisitorEntry(w, r, entry)
+		return
+	}
+
+	// Custom domain (CNAME -> relay).
+	if entry, ok := s.registry.getCustom(host); ok {
+		s.serveVisitorEntry(w, r, entry)
+		return
+	}
+
+	// Apex domain or direct IP: agent registration endpoint or landing page.
+	if host == s.domain || host == "" || net.ParseIP(host) != nil {
 		if r.URL.Path == tunnel.TunnelPath {
 			s.handleAgent(w, r)
 			return
@@ -128,8 +150,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Subdomain: visitor traffic for a tunnel.
-	s.handleVisitor(w, r, sub)
+	http.Error(w, fmt.Sprintf("devnat: no active tunnel for %q", host), http.StatusNotFound)
 }
 
 func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
@@ -191,8 +212,44 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, expiresAt time.Time) {
-	var sub string
-	if strings.TrimSpace(req.Subdomain) != "" {
+	hasSub := strings.TrimSpace(req.Subdomain) != ""
+	hasCustom := strings.TrimSpace(req.CustomDomain) != ""
+	if hasSub && hasCustom {
+		msg := "cannot specify both subdomain and custom_domain"
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+		c.Close(websocket.StatusPolicyViolation, msg)
+		return
+	}
+
+	var (
+		sub          string
+		customDomain string
+		pubURL       string
+	)
+
+	if hasCustom {
+		if !s.cfg.AllowCustomDomains && !s.cfg.Dev {
+			msg := "custom domains are disabled on this relay (configure --allow-custom-domains)"
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
+		var err error
+		customDomain, err = normalizeCustomDomain(req.CustomDomain, s.domain)
+		if err != nil {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+			c.Close(websocket.StatusPolicyViolation, err.Error())
+			return
+		}
+		if !s.registry.reserveCustom(customDomain, req.Password, expiresAt) {
+			msg := "custom domain in use: " + customDomain
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
+		defer s.registry.removeCustom(customDomain)
+		pubURL = s.publicHostURL(customDomain)
+	} else if hasSub {
 		sub = normalizeSub(req.Subdomain)
 		if sub == "" {
 			msg := "invalid or reserved subdomain: " + req.Subdomain
@@ -206,6 +263,8 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 			c.Close(websocket.StatusPolicyViolation, msg)
 			return
 		}
+		defer s.registry.remove(sub)
+		pubURL = s.publicURL(sub)
 	} else {
 		reserved := false
 		for range 5 {
@@ -220,15 +279,16 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 			c.Close(websocket.StatusInternalError, "subdomain allocation failed")
 			return
 		}
+		defer s.registry.remove(sub)
+		pubURL = s.publicURL(sub)
 	}
-	defer s.registry.remove(sub)
 
-	pubURL := s.publicURL(sub)
 	resp := tunnel.RegisterResponse{
-		OK:        true,
-		Mode:      tunnel.ModeHTTP,
-		URL:       pubURL,
-		Subdomain: sub,
+		OK:           true,
+		Mode:         tunnel.ModeHTTP,
+		URL:          pubURL,
+		Subdomain:    sub,
+		CustomDomain: customDomain,
 	}
 	if !expiresAt.IsZero() {
 		resp.ExpiresAt = &expiresAt
@@ -248,7 +308,11 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 		return
 	}
 	defer sess.Close()
-	s.registry.bind(sub, sess)
+	if customDomain != "" {
+		s.registry.bindCustom(customDomain, sess)
+	} else {
+		s.registry.bind(sub, sess)
+	}
 
 	if !expiresAt.IsZero() {
 		timer := time.AfterFunc(time.Until(expiresAt), func() {
@@ -341,13 +405,7 @@ func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunn
 	}
 }
 
-func (s *Server) handleVisitor(w http.ResponseWriter, r *http.Request, sub string) {
-	entry, ok := s.registry.get(sub)
-	if !ok {
-		http.Error(w, fmt.Sprintf("devnat: no active tunnel for %q", sub), http.StatusNotFound)
-		return
-	}
-
+func (s *Server) serveVisitorEntry(w http.ResponseWriter, r *http.Request, entry *tunnelEntry) {
 	if !s.checkVisitorAuth(w, r, entry) {
 		return
 	}
@@ -386,6 +444,20 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 		httpCount+tcpCount, httpCount, tcpCount)
 }
 
+// allowTLSName decides whether on-demand ACME certificate issuance is allowed
+// for the given SNI hostname. Custom domains are permitted only when explicitly
+// enabled and actively registered by an authenticated agent.
+func (s *Server) allowTLSName(name string) error {
+	n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if n == s.domain || strings.HasSuffix(n, "."+s.domain) {
+		return nil
+	}
+	if s.cfg.AllowCustomDomains && s.registry.hasCustomDomain(n) {
+		return nil
+	}
+	return fmt.Errorf("name %q not served by this relay", name)
+}
+
 func (s *Server) resolveExpiry(expiresSec int64) (time.Time, error) {
 	if expiresSec < 0 {
 		return time.Time{}, errors.New("expires_sec must be non-negative")
@@ -401,17 +473,21 @@ func (s *Server) resolveExpiry(expiresSec int64) (time.Time, error) {
 }
 
 func (s *Server) publicURL(sub string) string {
+	return s.publicHostURL(sub + "." + s.domain)
+}
+
+func (s *Server) publicHostURL(host string) string {
 	scheme := "https"
 	if s.cfg.Dev {
 		scheme = "http"
 	}
-	hostport := s.domain
+	hostport := host
 	if _, port, err := net.SplitHostPort(s.cfg.Addr); err == nil && port != "" {
 		if (s.cfg.Dev && port != "80") || (!s.cfg.Dev && port != "443") {
-			hostport = s.domain + ":" + port
+			hostport = host + ":" + port
 		}
 	}
-	return fmt.Sprintf("%s://%s.%s", scheme, sub, hostport)
+	return fmt.Sprintf("%s://%s", scheme, hostport)
 }
 
 func (s *Server) subdomain(host string) string {
@@ -459,4 +535,43 @@ func normalizeSub(s string) string {
 		return ""
 	}
 	return out
+}
+
+func normalizeCustomDomain(raw, baseDomain string) (string, error) {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if d == "" || len(d) > 253 {
+		return "", fmt.Errorf("invalid custom domain: %q", raw)
+	}
+	if net.ParseIP(d) != nil {
+		return "", fmt.Errorf("custom domain cannot be an IP address: %q", raw)
+	}
+	if baseDomain != "" && (d == baseDomain || strings.HasSuffix(d, "."+baseDomain)) {
+		return "", fmt.Errorf("use --subdomain for names under %s", baseDomain)
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("custom domain must be a valid FQDN: %q", raw)
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("invalid custom domain label %q in %q", label, raw)
+		}
+		for _, r := range label {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
+				return "", fmt.Errorf("invalid character in custom domain: %q", raw)
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	allDigits := true
+	for _, r := range tld {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", fmt.Errorf("invalid TLD in custom domain: %q", raw)
+	}
+	return d, nil
 }

@@ -848,4 +848,126 @@ func TestAutoReconnectPreservesSubdomain(t *testing.T) {
 	}
 }
 
+func TestCustomDomainEndToEnd(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "hello-custom-domain")
+	}))
+	defer backend.Close()
+
+	// 1. Non-dev relay with AllowCustomDomains=false rejects custom domain.
+	_, disabledWS := startTestRelay(t, relay.Config{
+		Domain: "relay.example.com",
+		Token:  "tok",
+		Dev:    false,
+	})
+	disAgent, err := agent.New(agent.Config{
+		Relay:        disabledWS,
+		Local:        backend.URL,
+		Token:        "tok",
+		CustomDomain: "demo.client.com",
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := disAgent.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected custom domains disabled error, got: %v", err)
+	}
+
+	// 2. Relay with AllowCustomDomains=true routes custom domain + enforces password gate.
+	ts, wsURL := startTestRelay(t, relay.Config{
+		Domain:             "relay.example.com",
+		Token:              "tok",
+		AllowCustomDomains: true,
+		Dev:                false,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan tunnel.RegisterResponse, 1)
+	a, err := agent.New(agent.Config{
+		Relay:        wsURL,
+		Local:        backend.URL,
+		Token:        "tok",
+		CustomDomain: "Demo.Cliente.com.br",
+		Password:     "vip123",
+		OnReady:      func(r tunnel.RegisterResponse) { ready <- r },
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.Run(ctx) }()
+
+	reg := <-ready
+	if reg.CustomDomain != "demo.cliente.com.br" || reg.URL != "https://demo.cliente.com.br" {
+		t.Fatalf("unexpected register response: %+v", reg)
+	}
+
+	// Duplicate agent claiming same custom domain must be rejected.
+	dupAgent, err := agent.New(agent.Config{
+		Relay:        wsURL,
+		Local:        backend.URL,
+		Token:        "tok",
+		CustomDomain: "demo.cliente.com.br",
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := dupAgent.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("expected custom domain in use error, got: %v", err)
+	}
+
+	// Unauthenticated request to custom domain -> 401.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/app", nil)
+	req.Host = "demo.cliente.com.br"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do unauth: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on protected custom domain, got %d", resp.StatusCode)
+	}
+
+	// Authenticated request -> 200.
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/app", nil)
+	req2.Host = "demo.cliente.com.br"
+	req2.SetBasicAuth("", "vip123")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("Do auth: %v", err)
+	}
+	body, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(body) != "hello-custom-domain" {
+		t.Fatalf("got status=%d body=%q", resp2.StatusCode, string(body))
+	}
+
+	// Close agent -> subsequent request returns 404.
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("agent exit error: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.NewRequest(http.MethodGet, ts.URL+"/app", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		r.Host = "demo.cliente.com.br"
+		res, err := http.DefaultClient.Do(r)
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == http.StatusNotFound {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected 404 after custom domain tunnel closed")
+}
+
+
 

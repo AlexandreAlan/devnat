@@ -3,18 +3,14 @@ package relay
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
 	"net/http"
 	"os"
-	"strings"
 
 	"github.com/caddyserver/certmagic"
 )
 
-// listenAndServeTLS serves the relay over HTTPS, issuing per-subdomain
-// certificates on demand via the TLS-ALPN-01 challenge. This only requires a
-// wildcard DNS record (*.domain -> relay IP); no DNS provider credentials are
-// needed.
+// listenAndServeTLS serves the relay over HTTPS, issuing per-subdomain (and
+// optionally active custom-domain) certificates on demand via TLS-ALPN-01.
 func (s *Server) listenAndServeTLS(srv *http.Server) error {
 	if dir := os.Getenv("DEVNAT_CERT_DIR"); dir != "" {
 		certmagic.Default.Storage = &certmagic.FileStorage{Path: dir}
@@ -26,11 +22,7 @@ func (s *Server) listenAndServeTLS(srv *http.Server) error {
 	cfg := certmagic.NewDefault()
 	cfg.OnDemand = &certmagic.OnDemandConfig{
 		DecisionFunc: func(ctx context.Context, name string) error {
-			n := strings.ToLower(name)
-			if n == s.domain || strings.HasSuffix(n, "."+s.domain) {
-				return nil
-			}
-			return fmt.Errorf("name %q not served by this relay", name)
+			return s.allowTLSName(name)
 		},
 	}
 
