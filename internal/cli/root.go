@@ -17,7 +17,7 @@ func Execute() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(httpCmd(), relayCmd())
+	root.AddCommand(httpCmd(), tcpCmd(), upCmd(), relayCmd())
 	return root.Execute()
 }
 

@@ -8,6 +8,7 @@
   :root {
     --bg: #0a0a0a;
     --panel: #111113;
+    --panel-alt: #16161a;
     --border: #1f1f23;
     --text: #ededed;
     --muted: #8a8a92;
@@ -15,94 +16,477 @@
     --green: #22c55e;
     --amber: #f59e0b;
     --red: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
     background: var(--bg);
     color: var(--text);
-    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 24px;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 14px 22px;
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(34,197,94,.15); }
-  .target { color: var(--muted); font-size: 13px; }
-  main { padding: 24px; max-width: 1100px; margin: 0 auto; }
-  .stats { display: flex; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
-  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; min-width: 120px; }
-  .stat .label { color: var(--muted); font-size: 12px; text-transform: none; }
-  .stat .value { font-size: 22px; font-weight: 600; margin-top: 4px; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(34,197,94,.16); }
+  .dot.offline { background: var(--amber); box-shadow: 0 0 0 3px rgba(245,158,11,.22); animation: pulse 1.4s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
+  .meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+  .pub-url { color: var(--accent); text-decoration: none; font-family: var(--mono); font-size: 12.5px; }
+  .pub-url:hover { text-decoration: underline; }
+  .btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn:hover { color: var(--text); border-color: #35353d; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+  .btn.primary:hover { opacity: .9; }
+  .btn.active { color: var(--text); border-color: var(--accent); background: rgba(59,130,246,.12); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill.lock { color: var(--amber); border-color: rgba(245,158,11,.35); }
+  .pill.ttl { color: var(--accent); border-color: rgba(59,130,246,.35); }
+  .pill.warn { color: var(--amber); border-color: rgba(245,158,11,.35); }
+  .pill.replayed { color: #a78bfa; border-color: rgba(167,139,250,.35); font-size: 10px; padding: 1px 6px; margin-left: 6px; }
+  .target { color: var(--muted); font-size: 12.5px; font-family: var(--mono); }
+
+  main { padding: 20px 22px; max-width: 1440px; margin: 0 auto; }
+  .top-row { display: flex; align-items: stretch; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  .stats { display: flex; gap: 12px; flex-wrap: wrap; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 16px; min-width: 112px; }
+  .stat .label { color: var(--muted); font-size: 11.5px; }
+  .stat .value { font-size: 20px; font-weight: 600; margin-top: 2px; }
+
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .search {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 6px 11px;
+    font-size: 12.5px;
+    min-width: 220px;
+    outline: none;
+  }
+  .search:focus { border-color: var(--accent); }
+
+  .layout { display: grid; grid-template-columns: 1fr; gap: 16px; align-items: start; }
+  .layout.with-detail { grid-template-columns: minmax(360px, 1.05fr) minmax(380px, 1fr); }
+  @media (max-width: 920px) { .layout.with-detail { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--panel-alt); }
+  tbody tr.selected { background: rgba(59,130,246,.12); }
   tr:last-child td { border-bottom: none; }
-  td.path { white-space: normal; word-break: break-all; color: var(--text); }
-  .method { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
-  .badge { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); }
+  td.path { white-space: normal; word-break: break-all; color: var(--text); font-family: var(--mono); font-size: 12.5px; }
+  .method { font-family: var(--mono); font-size: 12px; color: var(--muted); font-weight: 600; }
+  .badge { font-family: var(--mono); font-size: 11.5px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border); }
   .s2 { color: var(--green); border-color: rgba(34,197,94,.3); }
   .s3 { color: var(--accent); border-color: rgba(59,130,246,.3); }
   .s4 { color: var(--amber); border-color: rgba(245,158,11,.3); }
   .s5 { color: var(--red); border-color: rgba(239,68,68,.3); }
   .muted { color: var(--muted); }
-  .empty { text-align: center; color: var(--muted); padding: 48px 0; }
+  .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
+
+  .detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .detail-title { display: flex; align-items: center; gap: 8px; min-width: 0; font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+  .detail-actions { display: flex; align-items: center; gap: 6px; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 12px; gap: 4px; }
+  .tab {
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 9px 12px;
+    font-size: 12.5px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 500; }
+  .detail-body { padding: 14px 16px; max-height: 70vh; overflow: auto; }
+  .sec-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin: 0 0 8px;
+  }
+  .headers-grid {
+    display: grid;
+    grid-template-columns: minmax(110px, auto) 1fr;
+    gap: 4px 12px;
+    margin-bottom: 16px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .hk { color: var(--muted); word-break: break-word; }
+  .hv { color: var(--text); word-break: break-all; }
+  .hv.redacted { color: var(--muted); font-style: italic; }
+  pre.payload {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+  }
+  .trunc-note { color: var(--amber); font-size: 11.5px; margin-bottom: 8px; }
+  .replay-msg { font-size: 12px; color: var(--green); }
+  .replay-msg.err { color: var(--red); }
 </style>
 </head>
 <body>
   <header>
-    <div class="brand"><span class="dot"></span> DevNAT</div>
-    <div class="target" id="target"></div>
-  </header>
-  <main>
-    <div class="stats">
-      <div class="stat"><div class="label">Requests</div><div class="value" id="total">0</div></div>
-      <div class="stat"><div class="label">Errors (4xx/5xx)</div><div class="value" id="errors">0</div></div>
-      <div class="stat"><div class="label">Avg latency</div><div class="value" id="avg">—</div></div>
+    <div class="brand">
+      <span class="dot" id="dot"></span> DevNAT
+      <span class="pill warn" id="pill-conn" style="display:none">reconnecting</span>
+      <span class="pill lock" id="pill-lock" style="display:none">protected</span>
+      <span class="pill ttl" id="pill-ttl" style="display:none"></span>
     </div>
-    <table>
-      <thead>
-        <tr><th style="width:90px">Time</th><th style="width:70px">Method</th><th>Path</th><th style="width:80px">Status</th><th style="width:90px">Latency</th></tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-    <div class="empty" id="empty">No requests yet — open your public URL to see traffic here.</div>
+    <div class="meta">
+      <a class="pub-url" id="pub-url" target="_blank" rel="noopener noreferrer" style="display:none"></a>
+      <button class="btn" id="copy-btn" style="display:none" type="button">Copy</button>
+      <div class="target" id="target"></div>
+    </div>
+  </header>
+
+  <main>
+    <div class="top-row">
+      <div class="stats">
+        <div class="stat"><div class="label">Requests</div><div class="value" id="total">0</div></div>
+        <div class="stat"><div class="label">Errors (4xx/5xx)</div><div class="value" id="errors">0</div></div>
+        <div class="stat"><div class="label">Avg latency</div><div class="value" id="avg">—</div></div>
+      </div>
+      <div class="toolbar">
+        <input class="search" id="search" type="search" placeholder="Filter method or path..." />
+        <button class="btn active" data-filter="all" type="button">All</button>
+        <button class="btn" data-filter="2xx" type="button">2xx</button>
+        <button class="btn" data-filter="err" type="button">4xx/5xx</button>
+        <button class="btn" id="clear-btn" type="button">Clear</button>
+      </div>
+    </div>
+
+    <div class="layout" id="layout">
+      <div class="card">
+        <table>
+          <thead>
+            <tr><th style="width:82px">Time</th><th style="width:66px">Method</th><th>Path</th><th style="width:74px">Status</th><th style="width:78px">Latency</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty">No requests yet — open your public URL to see traffic here.</div>
+      </div>
+
+      <div class="card" id="detail-pane" style="display:none">
+        <div class="detail-head">
+          <div class="detail-title" id="detail-title"></div>
+          <div class="detail-actions">
+            <span class="replay-msg" id="replay-msg"></span>
+            <button class="btn primary" id="replay-btn" type="button">Replay</button>
+            <button class="btn" id="close-detail" type="button">Close</button>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab active" data-tab="req" type="button">Request</button>
+          <button class="tab" data-tab="resp" type="button">Response</button>
+        </div>
+        <div class="detail-body" id="detail-body"></div>
+      </div>
+    </div>
   </main>
 
 <script>
-function cls(s){ return s>=500?'s5':s>=400?'s4':s>=300?'s3':'s2'; }
-function fmtTime(t){ const d=new Date(t); return d.toLocaleTimeString(); }
+let expiresAt = null;
+let currentPubUrl = '';
+let allRequests = [];
+let selectedId = null;
+let selectedDetail = null;
+let activeTab = 'req';
+let statusFilter = 'all';
 
-async function meta(){
-  try { const r=await fetch('/api/meta'); const m=await r.json(); document.getElementById('target').textContent='→ '+m.local; } catch(e){}
+function esc(s){
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function cls(s){ return s>=500?'s5':s>=400?'s4':s>=300?'s3':'s2'; }
+function fmtTime(t){ return new Date(t).toLocaleTimeString(); }
+function fmtRemaining(ms){
+  if (ms <= 0) return 'expired';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `expires in ${h}h ${String(m).padStart(2,'0')}m`;
+  if (m > 0) return `expires in ${m}m ${String(sec).padStart(2,'0')}s`;
+  return `expires in ${sec}s`;
+}
+function prettyBody(raw){
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch(e){}
+  }
+  return raw;
 }
 
-async function tick(){
-  let data=[];
-  try { const r=await fetch('/api/requests'); data=await r.json()||[]; } catch(e){ return; }
-  const rows=document.getElementById('rows');
-  const empty=document.getElementById('empty');
-  empty.style.display = data.length ? 'none' : 'block';
+function updateTTL(){
+  const el = document.getElementById('pill-ttl');
+  if (!expiresAt) { el.style.display = 'none'; return; }
+  el.style.display = 'inline-block';
+  el.textContent = fmtRemaining(expiresAt.getTime() - Date.now());
+}
 
-  document.getElementById('total').textContent=data.length;
-  const errs=data.filter(d=>d.status>=400).length;
-  document.getElementById('errors').textContent=errs;
-  const avg=data.length? Math.round(data.reduce((a,d)=>a+d.durationMs,0)/data.length) : null;
-  document.getElementById('avg').textContent = avg===null?'—':avg+' ms';
+document.getElementById('copy-btn').addEventListener('click', async () => {
+  if (!currentPubUrl) return;
+  try {
+    await navigator.clipboard.writeText(currentPubUrl);
+    const btn = document.getElementById('copy-btn');
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+  } catch(e){}
+});
 
-  rows.innerHTML = data.map(d=>`
-    <tr>
+document.getElementById('search').addEventListener('input', renderRows);
+document.querySelectorAll('[data-filter]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    statusFilter = btn.dataset.filter;
+    document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b === btn));
+    renderRows();
+  });
+});
+
+document.getElementById('clear-btn').addEventListener('click', async () => {
+  try {
+    await fetch('/api/requests', { method: 'DELETE' });
+    allRequests = [];
+    closeDetail();
+    renderRows();
+  } catch(e){}
+});
+
+document.getElementById('close-detail').addEventListener('click', closeDetail);
+
+document.querySelectorAll('[data-tab]').forEach(tab => {
+  tab.addEventListener('click', () => {
+    activeTab = tab.dataset.tab;
+    document.querySelectorAll('[data-tab]').forEach(t => t.classList.toggle('active', t === tab));
+    renderDetailBody();
+  });
+});
+
+document.getElementById('replay-btn').addEventListener('click', async () => {
+  if (!selectedId) return;
+  const btn = document.getElementById('replay-btn');
+  const msg = document.getElementById('replay-msg');
+  btn.disabled = true;
+  msg.textContent = '';
+  msg.className = 'replay-msg';
+  try {
+    const r = await fetch(`/api/requests/${selectedId}/replay`, { method: 'POST' });
+    if (!r.ok) {
+      msg.className = 'replay-msg err';
+      msg.textContent = (await r.text()).trim() || 'Replay failed';
+      return;
+    }
+    const rec = await r.json();
+    msg.textContent = `Replayed → ${rec.status} (${rec.durationMs} ms)`;
+    await tick();
+    await selectRequest(rec.id);
+  } catch(e) {
+    msg.className = 'replay-msg err';
+    msg.textContent = 'Replay failed';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function closeDetail(){
+  selectedId = null;
+  selectedDetail = null;
+  document.getElementById('detail-pane').style.display = 'none';
+  document.getElementById('layout').classList.remove('with-detail');
+  renderRows();
+}
+
+async function selectRequest(id){
+  selectedId = id;
+  document.getElementById('replay-msg').textContent = '';
+  document.getElementById('detail-pane').style.display = 'block';
+  document.getElementById('layout').classList.add('with-detail');
+  renderRows();
+  try {
+    const r = await fetch(`/api/requests/${id}`);
+    if (!r.ok) { closeDetail(); return; }
+    selectedDetail = await r.json();
+    document.getElementById('detail-title').innerHTML =
+      `<span class="badge ${cls(selectedDetail.status)}">${selectedDetail.status}</span>` +
+      `<span class="method">${esc(selectedDetail.method)}</span>` +
+      `<span>${esc(selectedDetail.path)}</span>` +
+      `<span class="muted">(${selectedDetail.durationMs} ms)</span>`;
+    document.getElementById('replay-btn').disabled = !!selectedDetail.reqTruncated;
+    renderDetailBody();
+  } catch(e){}
+}
+
+function renderHeaders(h){
+  if (!h || !Object.keys(h).length) return '<div class="muted" style="margin-bottom:14px">No headers</div>';
+  const keys = Object.keys(h).sort((a,b) => a.localeCompare(b));
+  return '<div class="headers-grid">' + keys.map(k => {
+    const val = (h[k] || []).join(', ');
+    const red = val === '[redacted]' ? ' redacted' : '';
+    return `<div class="hk">${esc(k)}</div><div class="hv${red}">${esc(val)}</div>`;
+  }).join('') + '</div>';
+}
+
+function renderDetailBody(){
+  const el = document.getElementById('detail-body');
+  if (!selectedDetail) { el.innerHTML = ''; return; }
+  const isReq = activeTab === 'req';
+  const headers = isReq ? selectedDetail.reqHeaders : selectedDetail.respHeaders;
+  const body = isReq ? selectedDetail.reqBody : selectedDetail.respBody;
+  const trunc = isReq ? selectedDetail.reqTruncated : selectedDetail.respTruncated;
+
+  const formatted = prettyBody(body);
+  const truncHtml = trunc ? '<div class="trunc-note">Body truncated at 64 KiB for inspection.</div>' : '';
+  const bodyHtml = formatted
+    ? `<pre class="payload">${esc(formatted)}</pre>`
+    : '<div class="muted">Empty body</div>';
+
+  el.innerHTML = `
+    <div class="sec-title"><span>Headers</span></div>
+    ${renderHeaders(headers)}
+    <div class="sec-title">
+      <span>Body</span>
+      ${formatted ? '<button class="btn" id="copy-body-btn" type="button">Copy body</button>' : ''}
+    </div>
+    ${truncHtml}
+    ${bodyHtml}
+  `;
+  const copyBodyBtn = document.getElementById('copy-body-btn');
+  if (copyBodyBtn) {
+    copyBodyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(formatted);
+        copyBodyBtn.textContent = 'Copied';
+        setTimeout(() => { copyBodyBtn.textContent = 'Copy body'; }, 1200);
+      } catch(e){}
+    });
+  }
+}
+
+function renderRows(){
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const filtered = allRequests.filter(d => {
+    if (statusFilter === '2xx' && (d.status < 200 || d.status >= 300)) return false;
+    if (statusFilter === 'err' && d.status < 400) return false;
+    if (q && !(d.path.toLowerCase().includes(q) || d.method.toLowerCase().includes(q))) return false;
+    return true;
+  });
+
+  document.getElementById('total').textContent = allRequests.length;
+  const errs = allRequests.filter(d => d.status >= 400).length;
+  document.getElementById('errors').textContent = errs;
+  const avg = allRequests.length ? Math.round(allRequests.reduce((a,d) => a + d.durationMs, 0) / allRequests.length) : null;
+  document.getElementById('avg').textContent = avg === null ? '—' : avg + ' ms';
+
+  const rows = document.getElementById('rows');
+  const empty = document.getElementById('empty');
+  empty.style.display = filtered.length ? 'none' : 'block';
+  empty.textContent = allRequests.length
+    ? 'No requests match the current filter.'
+    : 'No requests yet — open your public URL to see traffic here.';
+
+  rows.innerHTML = filtered.map(d => `
+    <tr data-id="${d.id}" class="${d.id === selectedId ? 'selected' : ''}">
       <td class="muted">${fmtTime(d.time)}</td>
-      <td class="method">${d.method}</td>
-      <td class="path">${d.path.replace(/</g,'&lt;')}</td>
+      <td class="method">${esc(d.method)}</td>
+      <td class="path">${esc(d.path)}${d.replayed ? '<span class="pill replayed">replayed</span>' : ''}</td>
       <td><span class="badge ${cls(d.status)}">${d.status}</span></td>
       <td class="muted">${d.durationMs} ms</td>
     </tr>`).join('');
+
+  rows.querySelectorAll('tr').forEach(tr => {
+    tr.addEventListener('click', () => selectRequest(Number(tr.dataset.id)));
+  });
+}
+
+async function meta(){
+  try {
+    const r = await fetch('/api/meta');
+    const m = await r.json();
+    document.getElementById('target').textContent = '→ ' + m.local;
+    const dot = document.getElementById('dot');
+    const connPill = document.getElementById('pill-conn');
+    if (m.url) {
+      currentPubUrl = m.url;
+      const a = document.getElementById('pub-url');
+      a.href = m.url;
+      a.textContent = m.url;
+      a.style.display = 'inline';
+      document.getElementById('copy-btn').style.display = 'inline-block';
+      dot.classList.toggle('offline', !m.connected);
+      connPill.style.display = m.connected ? 'none' : 'inline-block';
+    }
+    document.getElementById('pill-lock').style.display = m.protected ? 'inline-block' : 'none';
+    expiresAt = m.expiresAt ? new Date(m.expiresAt) : null;
+    updateTTL();
+  } catch(e){}
+}
+
+async function tick(){
+  updateTTL();
+  meta();
+  try {
+    const r = await fetch('/api/requests');
+    allRequests = await r.json() || [];
+    renderRows();
+  } catch(e){}
 }
 
 meta();

@@ -7,6 +7,7 @@ require (
 	github.com/coder/websocket v1.8.12
 	github.com/spf13/cobra v1.8.1
 	github.com/xtaci/smux v1.5.34
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
