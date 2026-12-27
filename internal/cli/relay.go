@@ -58,7 +58,8 @@ func relayCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&cfg.Addr, "addr", envOr("DEVNAT_ADDR", ":443"), "listen address")
 	cmd.Flags().StringVar(&cfg.Domain, "domain", os.Getenv("DEVNAT_DOMAIN"), "public base domain (e.g. devnat.example.com)")
-	cmd.Flags().StringVar(&cfg.Token, "token", os.Getenv("DEVNAT_TOKEN"), "shared auth token (empty disables auth)")
+	cmd.Flags().StringVar(&cfg.Token, "token", os.Getenv("DEVNAT_TOKEN"), "shared auth token (empty disables auth unless --tokens-file is set)")
+	cmd.Flags().StringVar(&cfg.TokensFile, "tokens-file", os.Getenv("DEVNAT_TOKENS_FILE"), "JSON/YAML file with per-user tokens, quotas, and reserved domains")
 	cmd.Flags().StringVar(&cfg.Email, "email", os.Getenv("DEVNAT_EMAIL"), "ACME contact email for automatic TLS")
 	cmd.Flags().BoolVar(&cfg.Dev, "dev", false, "dev mode: plain HTTP, no TLS")
 	cmd.Flags().StringVar(&cfg.TCPPorts, "tcp-ports", os.Getenv("DEVNAT_TCP_PORTS"), "port range for raw TCP tunnels (e.g. 10000-10100; empty disables in prod)")

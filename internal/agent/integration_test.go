@@ -969,5 +969,110 @@ func TestCustomDomainEndToEnd(t *testing.T) {
 	t.Fatal("expected 404 after custom domain tunnel closed")
 }
 
+func TestMultiUserRegistryEndToEnd(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "multi-user-ok")
+	}))
+	defer backend.Close()
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("tcp listen: %v", err)
+	}
+	defer tcpLn.Close()
+
+	f := false
+	tr := true
+	_, wsURL := startTestRelay(t, relay.Config{
+		Domain: "relay.example.com",
+		Dev:    true,
+		Users: []relay.UserConfig{
+			{
+				Name:          "xande",
+				Token:         "tok-xande",
+				Subdomains:    []string{"dtalk"},
+				CustomDomains: []string{"demo.davs.com.br"},
+				AllowRandom:   &tr,
+				AllowTCP:      &tr,
+				MaxTunnels:    2,
+			},
+			{
+				Name:        "guest",
+				Token:       "tok-guest",
+				Subdomains:  []string{"guest"},
+				AllowRandom: &f,
+				AllowTCP:    &f,
+				MaxTunnels:  1,
+			},
+		},
+	})
+
+	// 1. Unknown token is rejected.
+	bad, _ := agent.New(agent.Config{Relay: wsURL, Local: backend.URL, Token: "unknown"})
+	if err := bad.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid token") {
+		t.Fatalf("expected invalid token, got: %v", err)
+	}
+
+	// 2. Guest cannot steal xande's reserved subdomain.
+	steal, _ := agent.New(agent.Config{Relay: wsURL, Local: backend.URL, Token: "tok-guest", Subdomain: "dtalk"})
+	if err := steal.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reserved for another user") {
+		t.Fatalf("expected reserved error, got: %v", err)
+	}
+
+	// 3. Guest cannot open random subdomain (allow_random=false).
+	randGuest, _ := agent.New(agent.Config{Relay: wsURL, Local: backend.URL, Token: "tok-guest"})
+	if err := randGuest.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reserved subdomains") {
+		t.Fatalf("expected allow_random rejection, got: %v", err)
+	}
+
+	// 4. Guest cannot open TCP tunnel (allow_tcp=false).
+	tcpGuest, _ := agent.NewTCP(agent.TCPConfig{Relay: wsURL, Local: tcpLn.Addr().String(), Token: "tok-guest"})
+	if err := tcpGuest.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "TCP tunnels are not permitted") {
+		t.Fatalf("expected TCP permission rejection, got: %v", err)
+	}
+
+	// 5. Xande opens 2 tunnels (reserved subdomain + reserved custom domain) -> succeeds; 3rd hits MaxTunnels=2.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r1 := make(chan tunnel.RegisterResponse, 1)
+	x1, _ := agent.New(agent.Config{
+		Relay:     wsURL,
+		Local:     backend.URL,
+		Token:     "tok-xande",
+		Subdomain: "dtalk",
+		OnReady:   func(r tunnel.RegisterResponse) { r1 <- r },
+	})
+	e1 := make(chan error, 1)
+	go func() { e1 <- x1.Run(ctx) }()
+	<-r1
+
+	r2 := make(chan tunnel.RegisterResponse, 1)
+	x2, _ := agent.New(agent.Config{
+		Relay:        wsURL,
+		Local:        backend.URL,
+		Token:        "tok-xande",
+		CustomDomain: "demo.davs.com.br",
+		OnReady:      func(r tunnel.RegisterResponse) { r2 <- r },
+	})
+	e2 := make(chan error, 1)
+	go func() { e2 <- x2.Run(ctx) }()
+	<-r2
+
+	x3, _ := agent.New(agent.Config{
+		Relay: wsURL,
+		Local: backend.URL,
+		Token: "tok-xande",
+	})
+	if err := x3.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "user tunnel limit reached") {
+		t.Fatalf("expected user tunnel limit reached, got: %v", err)
+	}
+
+	cancel()
+	<-e1
+	<-e2
+}
+
+
 
 

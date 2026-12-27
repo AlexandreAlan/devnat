@@ -24,13 +24,15 @@ import (
 type Config struct {
 	Addr               string        // listen address, e.g. ":443" or ":8000"
 	Domain             string        // public base domain, e.g. "devnat.example.com"
-	Token              string        // shared secret; empty disables auth
+	Token              string        // shared secret; empty disables auth (unless TokensFile/Users is set)
+	TokensFile         string        // optional JSON/YAML file with per-user tokens, quotas, and reserved domains
+	Users              []UserConfig  // optional inline multi-user definitions (overrides nothing if empty)
 	Email              string        // ACME contact email (used when TLS is enabled)
 	Dev                bool          // dev mode: plain HTTP, no TLS
 	TCPPorts           string        // allowed port range for raw TCP tunnels, e.g. "10000-10100"
 	MaxTTL             time.Duration // optional maximum tunnel lifetime (0 = unlimited)
 	MaxTunnels         int           // optional cap on total active tunnels (0 = unlimited)
-	AllowCustomDomains bool          // allow CNAME custom domains with on-demand TLS (requires Token in prod)
+	AllowCustomDomains bool          // allow CNAME custom domains with on-demand TLS (requires auth in prod)
 	AuthMaxFailures    int           // failed password attempts allowed per window (default 10)
 	AuthWindow         time.Duration // password rate-limit window (default 1m)
 }
@@ -42,6 +44,7 @@ type Server struct {
 	registry  *registry
 	tcpPool   *tcpPool
 	authLimit *authLimiter
+	users     *userRegistry
 }
 
 // New validates the configuration and builds a relay server.
@@ -56,15 +59,32 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxTunnels < 0 {
 		return nil, errors.New("relay: --max-tunnels must be non-negative")
 	}
-	if cfg.AllowCustomDomains && !cfg.Dev && strings.TrimSpace(cfg.Token) == "" {
-		return nil, errors.New("relay: --allow-custom-domains requires --token in production")
+
+	domain := strings.ToLower(strings.TrimSpace(cfg.Domain))
+	var users *userRegistry
+	if strings.TrimSpace(cfg.TokensFile) != "" {
+		users, err = loadUsersFile(cfg.TokensFile, domain)
+		if err != nil {
+			return nil, err
+		}
+	} else if len(cfg.Users) > 0 {
+		users, err = newUserRegistry(cfg.Users, domain)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	hasAuth := strings.TrimSpace(cfg.Token) != "" || users != nil
+	if cfg.AllowCustomDomains && !cfg.Dev && !hasAuth {
+		return nil, errors.New("relay: --allow-custom-domains requires --token or --tokens-file in production")
 	}
 	return &Server{
 		cfg:       cfg,
-		domain:    strings.ToLower(strings.TrimSpace(cfg.Domain)),
+		domain:    domain,
 		registry:  newRegistry(),
 		tcpPool:   pool,
 		authLimit: newAuthLimiter(cfg.AuthMaxFailures, cfg.AuthWindow),
+		users:     users,
 	}, nil
 }
 
@@ -174,10 +194,17 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.Token != "" && !constantTimeEqual(req.Token, s.cfg.Token) {
-		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "invalid token"})
-		c.Close(websocket.StatusPolicyViolation, "invalid token")
-		return
+	var user *userPolicy
+	if s.users != nil || s.cfg.Token != "" {
+		if u, ok := s.users.authenticate(req.Token); ok {
+			user = u
+		} else if s.cfg.Token != "" && constantTimeEqual(req.Token, s.cfg.Token) {
+			// Global shared token authenticated.
+		} else {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: "invalid token"})
+			c.Close(websocket.StatusPolicyViolation, "invalid token")
+			return
+		}
 	}
 
 	if s.cfg.MaxTunnels > 0 && s.registry.count()+s.tcpPool.count() >= s.cfg.MaxTunnels {
@@ -185,6 +212,16 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
 		c.Close(websocket.StatusPolicyViolation, msg)
 		return
+	}
+
+	if user != nil && user.maxTunnels > 0 {
+		active := s.registry.countByOwner(user.name) + s.tcpPool.countByOwner(user.name)
+		if active >= user.maxTunnels {
+			msg := fmt.Sprintf("user tunnel limit reached (%d)", user.maxTunnels)
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
 	}
 
 	expiresAt, err := s.resolveExpiry(req.ExpiresSec)
@@ -201,9 +238,9 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 
 	switch mode {
 	case tunnel.ModeHTTP:
-		s.handleHTTPAgent(ctx, c, req, expiresAt)
+		s.handleHTTPAgent(ctx, c, req, user, expiresAt)
 	case tunnel.ModeTCP:
-		s.handleTCPAgent(ctx, c, req, expiresAt)
+		s.handleTCPAgent(ctx, c, req, user, expiresAt)
 	default:
 		msg := fmt.Sprintf("unsupported tunnel mode: %q", req.Mode)
 		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
@@ -211,7 +248,7 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, expiresAt time.Time) {
+func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, user *userPolicy, expiresAt time.Time) {
 	hasSub := strings.TrimSpace(req.Subdomain) != ""
 	hasCustom := strings.TrimSpace(req.CustomDomain) != ""
 	if hasSub && hasCustom {
@@ -221,6 +258,11 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 		return
 	}
 
+	owner := ""
+	if user != nil {
+		owner = user.name
+	}
+
 	var (
 		sub          string
 		customDomain string
@@ -228,12 +270,6 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 	)
 
 	if hasCustom {
-		if !s.cfg.AllowCustomDomains && !s.cfg.Dev {
-			msg := "custom domains are disabled on this relay (configure --allow-custom-domains)"
-			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
-			c.Close(websocket.StatusPolicyViolation, msg)
-			return
-		}
 		var err error
 		customDomain, err = normalizeCustomDomain(req.CustomDomain, s.domain)
 		if err != nil {
@@ -241,7 +277,18 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 			c.Close(websocket.StatusPolicyViolation, err.Error())
 			return
 		}
-		if !s.registry.reserveCustom(customDomain, req.Password, expiresAt) {
+		if !s.cfg.AllowCustomDomains && !s.cfg.Dev && !s.users.hasCustomDomainOwner(customDomain) {
+			msg := "custom domains are disabled on this relay (configure --allow-custom-domains)"
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
+			c.Close(websocket.StatusPolicyViolation, msg)
+			return
+		}
+		if err := s.users.canUseCustomDomain(user, customDomain); err != nil {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+			c.Close(websocket.StatusPolicyViolation, err.Error())
+			return
+		}
+		if !s.registry.reserveCustom(customDomain, owner, req.Password, expiresAt) {
 			msg := "custom domain in use: " + customDomain
 			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
 			c.Close(websocket.StatusPolicyViolation, msg)
@@ -257,7 +304,12 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 			c.Close(websocket.StatusPolicyViolation, msg)
 			return
 		}
-		if !s.registry.reserve(sub, req.Password, expiresAt) {
+		if err := s.users.canUseSubdomain(user, sub); err != nil {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+			c.Close(websocket.StatusPolicyViolation, err.Error())
+			return
+		}
+		if !s.registry.reserve(sub, owner, req.Password, expiresAt) {
 			msg := "subdomain in use: " + sub
 			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: msg})
 			c.Close(websocket.StatusPolicyViolation, msg)
@@ -266,10 +318,18 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 		defer s.registry.remove(sub)
 		pubURL = s.publicURL(sub)
 	} else {
+		if err := s.users.canUseRandomSubdomain(user); err != nil {
+			_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+			c.Close(websocket.StatusPolicyViolation, err.Error())
+			return
+		}
 		reserved := false
 		for range 5 {
 			sub = randomSub()
-			if s.registry.reserve(sub, req.Password, expiresAt) {
+			if s.users.canUseSubdomain(user, sub) != nil {
+				continue
+			}
+			if s.registry.reserve(sub, owner, req.Password, expiresAt) {
 				reserved = true
 				break
 			}
@@ -322,7 +382,11 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 		defer timer.Stop()
 	}
 
-	log.Printf("relay: tunnel opened  %s (protected=%v)", pubURL, req.Password != "")
+	if owner != "" {
+		log.Printf("relay: tunnel opened  %s (user=%s, protected=%v)", pubURL, owner, req.Password != "")
+	} else {
+		log.Printf("relay: tunnel opened  %s (protected=%v)", pubURL, req.Password != "")
+	}
 	defer log.Printf("relay: tunnel closed  %s", pubURL)
 
 	// The agent does not open streams toward the relay; AcceptStream blocks
@@ -334,8 +398,19 @@ func (s *Server) handleHTTPAgent(ctx context.Context, c *websocket.Conn, req tun
 	}
 }
 
-func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, expiresAt time.Time) {
-	ln, port, err := s.tcpPool.listen(req.RemotePort, s.cfg.Dev)
+func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunnel.RegisterRequest, user *userPolicy, expiresAt time.Time) {
+	if err := s.users.canUseTCP(user); err != nil {
+		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
+		c.Close(websocket.StatusPolicyViolation, err.Error())
+		return
+	}
+
+	owner := ""
+	if user != nil {
+		owner = user.name
+	}
+
+	ln, port, err := s.tcpPool.listen(req.RemotePort, owner, s.cfg.Dev)
 	if err != nil {
 		_ = wsjson.Write(ctx, c, tunnel.RegisterResponse{OK: false, Error: err.Error()})
 		c.Close(websocket.StatusPolicyViolation, err.Error())
@@ -378,7 +453,11 @@ func (s *Server) handleTCPAgent(ctx context.Context, c *websocket.Conn, req tunn
 		defer timer.Stop()
 	}
 
-	log.Printf("relay: tunnel opened  %s", pubURL)
+	if owner != "" {
+		log.Printf("relay: tunnel opened  %s (user=%s)", pubURL, owner)
+	} else {
+		log.Printf("relay: tunnel opened  %s", pubURL)
+	}
 	defer log.Printf("relay: tunnel closed  %s", pubURL)
 
 	go func() {
@@ -446,13 +525,14 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 
 // allowTLSName decides whether on-demand ACME certificate issuance is allowed
 // for the given SNI hostname. Custom domains are permitted only when explicitly
-// enabled and actively registered by an authenticated agent.
+// enabled (or granted in --tokens-file) and actively registered by an
+// authenticated agent.
 func (s *Server) allowTLSName(name string) error {
 	n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 	if n == s.domain || strings.HasSuffix(n, "."+s.domain) {
 		return nil
 	}
-	if s.cfg.AllowCustomDomains && s.registry.hasCustomDomain(n) {
+	if (s.cfg.AllowCustomDomains || s.users.hasCustomDomainOwner(n)) && s.registry.hasCustomDomain(n) {
 		return nil
 	}
 	return fmt.Errorf("name %q not served by this relay", name)

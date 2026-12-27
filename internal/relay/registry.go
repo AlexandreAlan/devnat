@@ -11,6 +11,7 @@ import (
 
 type tunnelEntry struct {
 	subdomain    string // subdomain label or custom domain FQDN (used for auth label & cookie scope)
+	owner        string // optional multi-user token owner name
 	session      *smux.Session
 	hasPassword  bool
 	passwordHash [32]byte
@@ -33,9 +34,10 @@ func newRegistry() *registry {
 	}
 }
 
-func newTunnelEntry(label, password string, expiresAt time.Time) *tunnelEntry {
+func newTunnelEntry(label, owner, password string, expiresAt time.Time) *tunnelEntry {
 	entry := &tunnelEntry{
 		subdomain: label,
+		owner:     owner,
 		expiresAt: expiresAt,
 	}
 	if password != "" {
@@ -48,13 +50,13 @@ func newTunnelEntry(label, password string, expiresAt time.Time) *tunnelEntry {
 
 // reserve claims a subdomain before the session is ready. It returns false if
 // the subdomain is already taken.
-func (r *registry) reserve(sub, password string, expiresAt time.Time) bool {
+func (r *registry) reserve(sub, owner, password string, expiresAt time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.tunnels[sub]; exists {
 		return false
 	}
-	r.tunnels[sub] = newTunnelEntry(sub, password, expiresAt)
+	r.tunnels[sub] = newTunnelEntry(sub, owner, password, expiresAt)
 	return true
 }
 
@@ -82,13 +84,13 @@ func (r *registry) get(sub string) (*tunnelEntry, bool) {
 }
 
 // reserveCustom claims a custom FQDN before the session is ready.
-func (r *registry) reserveCustom(domain, password string, expiresAt time.Time) bool {
+func (r *registry) reserveCustom(domain, owner, password string, expiresAt time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.customDomains[domain]; exists {
 		return false
 	}
-	r.customDomains[domain] = newTunnelEntry(domain, password, expiresAt)
+	r.customDomains[domain] = newTunnelEntry(domain, owner, password, expiresAt)
 	return true
 }
 
@@ -141,6 +143,23 @@ func (r *registry) count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.tunnels) + len(r.customDomains)
+}
+
+func (r *registry) countByOwner(owner string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := 0
+	for _, t := range r.tunnels {
+		if t.owner == owner {
+			n++
+		}
+	}
+	for _, t := range r.customDomains {
+		if t.owner == owner {
+			n++
+		}
+	}
+	return n
 }
 
 // closeAll closes every bound smux session so agents detect relay shutdown

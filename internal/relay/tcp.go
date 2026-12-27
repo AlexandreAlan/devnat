@@ -12,8 +12,9 @@ import (
 )
 
 type tcpEntry struct {
-	ln   net.Listener
-	sess *smux.Session
+	owner string
+	ln    net.Listener
+	sess  *smux.Session
 }
 
 // tcpPool manages public TCP ports allocated to raw TCP tunnels.
@@ -79,7 +80,7 @@ func parsePort(s string) (int, error) {
 
 // listen opens a TCP listener for a raw TCP tunnel. When dev is true and no
 // explicit range was configured, an ephemeral OS port is allowed.
-func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
+func (p *tcpPool) listen(requested int, owner string, dev bool) (net.Listener, int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -102,7 +103,7 @@ func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
 		if err != nil {
 			return nil, 0, fmt.Errorf("bind port %d: %w", requested, err)
 		}
-		p.inUse[requested] = &tcpEntry{ln: ln}
+		p.inUse[requested] = &tcpEntry{owner: owner, ln: ln}
 		return ln, requested, nil
 	}
 
@@ -113,7 +114,7 @@ func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
 			return nil, 0, err
 		}
 		port := ln.Addr().(*net.TCPAddr).Port
-		p.inUse[port] = &tcpEntry{ln: ln}
+		p.inUse[port] = &tcpEntry{owner: owner, ln: ln}
 		return ln, port, nil
 	}
 
@@ -125,7 +126,7 @@ func (p *tcpPool) listen(requested int, dev bool) (net.Listener, int, error) {
 		if err != nil {
 			continue
 		}
-		p.inUse[port] = &tcpEntry{ln: ln}
+		p.inUse[port] = &tcpEntry{owner: owner, ln: ln}
 		return ln, port, nil
 	}
 	return nil, 0, fmt.Errorf("no free TCP ports available in range %d-%d", p.min, p.max)
@@ -149,6 +150,18 @@ func (p *tcpPool) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.inUse)
+}
+
+func (p *tcpPool) countByOwner(owner string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, e := range p.inUse {
+		if e.owner == owner {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *tcpPool) closeAll() {

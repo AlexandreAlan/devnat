@@ -2,6 +2,7 @@ package relay
 
 import (
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
@@ -103,10 +104,10 @@ func TestTCPPoolProdDisabledVsDevEphemeral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTCPPool: %v", err)
 	}
-	if _, _, err := pool.listen(0, false); err == nil {
+	if _, _, err := pool.listen(0, "", false); err == nil {
 		t.Fatal("expected error when TCP disabled in prod mode")
 	}
-	ln, port, err := pool.listen(0, true)
+	ln, port, err := pool.listen(0, "", true)
 	if err != nil {
 		t.Fatalf("dev listen failed: %v", err)
 	}
@@ -251,7 +252,7 @@ func TestAllowTLSNameOnDemandGuard(t *testing.T) {
 	}
 
 	// Once reserved by an authenticated agent, ACME issuance is allowed.
-	if !srv.registry.reserveCustom("demo.client.com", "", time.Time{}) {
+	if !srv.registry.reserveCustom("demo.client.com", "admin", "", time.Time{}) {
 		t.Fatal("reserveCustom failed")
 	}
 	if err := srv.allowTLSName("DEMO.CLIENT.COM."); err != nil {
@@ -264,5 +265,71 @@ func TestAllowTLSNameOnDemandGuard(t *testing.T) {
 		t.Fatal("expected removed custom domain to be rejected")
 	}
 }
+
+func TestUserRegistryFileAndValidation(t *testing.T) {
+	t.Setenv("TEST_XANDE_TOKEN", "tok-xande-secret")
+	dir := t.TempDir()
+	path := dir + "/tokens.yaml"
+	content := `
+users:
+  - name: xande
+    token: ${TEST_XANDE_TOKEN}
+    subdomains: ["dtalk", "erp"]
+    custom_domains: ["demo.davs.com.br"]
+    max_tunnels: 5
+  - name: guest
+    token: tok-guest
+    subdomains: ["guest"]
+    allow_random: false
+    allow_tcp: false
+    max_tunnels: 1
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	ur, err := loadUsersFile(path, "relay.example.com")
+	if err != nil {
+		t.Fatalf("loadUsersFile: %v", err)
+	}
+
+	xande, ok := ur.authenticate("tok-xande-secret")
+	if !ok || xande.name != "xande" {
+		t.Fatalf("failed to auth xande: ok=%v", ok)
+	}
+	guest, ok := ur.authenticate("tok-guest")
+	if !ok || guest.name != "guest" {
+		t.Fatalf("failed to auth guest: ok=%v", ok)
+	}
+	if _, ok := ur.authenticate("invalid"); ok {
+		t.Fatal("invalid token must not authenticate")
+	}
+
+	// Ownership & policy enforcement.
+	if err := ur.canUseSubdomain(guest, "dtalk"); err == nil {
+		t.Fatal("guest must not use xande's reserved subdomain")
+	}
+	if err := ur.canUseSubdomain(xande, "dtalk"); err != nil {
+		t.Fatalf("xande should use own subdomain: %v", err)
+	}
+	if err := ur.canUseRandomSubdomain(guest); err == nil {
+		t.Fatal("guest with allow_random=false must not use random subdomain")
+	}
+	if err := ur.canUseTCP(guest); err == nil {
+		t.Fatal("guest with allow_tcp=false must not use TCP")
+	}
+	if err := ur.canUseTCP(xande); err != nil {
+		t.Fatalf("xande should use TCP: %v", err)
+	}
+
+	// Conflicting subdomain ownership across two users must fail validation.
+	if _, err := newUserRegistry([]UserConfig{
+		{Name: "a", Token: "t1", Subdomains: []string{"shared"}},
+		{Name: "b", Token: "t2", Subdomains: []string{"shared"}},
+	}, "relay.example.com"); err == nil {
+		t.Fatal("expected duplicate reserved subdomain error")
+	}
+}
+
 
 

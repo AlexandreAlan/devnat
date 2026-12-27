@@ -71,6 +71,10 @@ behind NAT, CGNAT, dynamic IPs and corporate firewalls.
   live URL/copy button, connection status, TTL countdown, request/response
   headers & JSON body viewer (with sensitive header redaction), search/status
   filters, and one-click local webhook **Replay**.
+- **Multi-tunnel stack (`devnat up`)** — launch HTTP and TCP tunnels together
+  from a single `devnat.yaml` (or `devnat.json`) with `${ENV}` expansion.
+- **Multi-user token registry (`--tokens-file`)** — per-token reserved
+  subdomains, reserved custom domains, TCP permission, and per-user tunnel caps.
 - **Single static binary** — same binary is both `agent` and `relay`.
 - **Token auth & relay limits** — constant-time shared secret verification plus
   optional `--max-tunnels` cap.
@@ -94,15 +98,35 @@ Then start it:
 devnat relay --domain example.com --email you@example.com --token "$(openssl rand -hex 24)"
 ```
 
-To also allow raw TCP tunnels (`devnat tcp`) and custom CNAME domains (`--domain`):
+To also allow raw TCP tunnels (`devnat tcp`), custom CNAME domains (`--domain`),
+and a multi-user registry (`--tokens-file`):
 
 ```bash
 devnat relay --domain example.com --email you@example.com \
-  --token "$(openssl rand -hex 24)" \
+  --tokens-file /etc/devnat/tokens.yaml \
   --tcp-ports 10000-10100 \
   --allow-custom-domains \
   --max-ttl 24h \
   --max-tunnels 50
+```
+
+Example `tokens.yaml` (JSON is also accepted):
+
+```yaml
+users:
+  - name: alice
+    token: ${ALICE_TOKEN}
+    subdomains: ["alice", "staging"]
+    custom_domains: ["demo.client.com"]
+    allow_random: true
+    allow_tcp: true
+    max_tunnels: 5
+  - name: guest
+    token: ${GUEST_TOKEN}
+    subdomains: ["guest"]
+    allow_random: false
+    allow_tcp: false
+    max_tunnels: 1
 ```
 
 Or with Docker:
@@ -151,6 +175,40 @@ devnat tcp 5432 --expires 1h --relay wss://example.com --token <token>
 psql -h example.com -p 10000 -U postgres
 ```
 
+### 4. Run multiple tunnels together (`devnat up`)
+
+Create a `devnat.yaml` (or `devnat.json`) in your project:
+
+```yaml
+relay: wss://example.com
+token: ${DEVNAT_TOKEN}
+reconnect: true
+
+tunnels:
+  web:
+    type: http
+    local: 3000
+    subdomain: acme-web
+    password: ${DEMO_PASSWORD}
+    expires: 2h
+    dashboard: 127.0.0.1:4040
+  api:
+    type: http
+    local: localhost:8000
+    subdomain: acme-api
+  db:
+    type: tcp
+    local: 5432
+    expires: 2h
+```
+
+Start all tunnels (or a subset):
+
+```bash
+devnat up             # starts web, api, and db together
+devnat up web api     # starts only web and api
+```
+
 Stop any tunnel early with `Ctrl-C`.
 
 ---
@@ -188,9 +246,10 @@ Every flag has an environment-variable equivalent where noted.
 | `--domain` | `DEVNAT_DOMAIN` | — (required) | Public base domain. |
 | `--addr` | `DEVNAT_ADDR` | `:443` | Listen address. |
 | `--email` | `DEVNAT_EMAIL` | — | ACME contact email for TLS. |
-| `--token` | `DEVNAT_TOKEN` | empty | Shared secret; empty = open relay. |
+| `--token` | `DEVNAT_TOKEN` | empty | Shared secret; empty = open relay (unless `--tokens-file` is set). |
+| `--tokens-file` | `DEVNAT_TOKENS_FILE` | empty | JSON/YAML multi-user registry (per-token reserved domains, TCP toggle, quotas). |
 | `--tcp-ports` | `DEVNAT_TCP_PORTS` | empty | Port range for raw TCP tunnels (e.g. `10000-10100`); empty disables TCP in prod. |
-| `--allow-custom-domains` | `DEVNAT_ALLOW_CUSTOM_DOMAINS` | `false` | Allow custom CNAME domains with on-demand TLS (requires `--token` in prod). |
+| `--allow-custom-domains` | `DEVNAT_ALLOW_CUSTOM_DOMAINS` | `false` | Allow custom CNAME domains with on-demand TLS (requires auth in prod). |
 | `--max-ttl` | `DEVNAT_MAX_TTL` | empty | Maximum tunnel lifetime (e.g. `24h`); empty = unlimited. |
 | `--max-tunnels` | `DEVNAT_MAX_TUNNELS` | `0` | Maximum concurrent active tunnels (`0` = unlimited). |
 | `--dev` | — | `false` | Plain HTTP, no TLS (local testing). |
@@ -218,6 +277,14 @@ Every flag has an environment-variable equivalent where noted.
 | `--remote-port` | — | `0` (auto) | Requested public TCP port on the relay. |
 | `--expires` | — | `0` | Auto-close tunnel after duration (e.g. `30m`, `2h`). |
 | `--reconnect` | — | `true` | Automatically reconnect with exponential backoff if the tunnel drops. |
+
+### Multi-tunnel (`devnat up [tunnel...]`)
+
+| Flag | Env | Default | Description |
+|------|-----|---------|-------------|
+| `-f`, `--file` | — | `devnat.yaml` / `.yml` / `.json` | Path to multi-tunnel config file. |
+| `--relay` | `DEVNAT_RELAY` | from config | Override relay WebSocket URL. |
+| `--token` | `DEVNAT_TOKEN` | from config | Override auth token. |
 
 ---
 
@@ -254,14 +321,15 @@ Requires Go 1.26+.
 
 ## Security
 
-- Always set `--token` on a public relay; otherwise anyone can open tunnels.
-- `--allow-custom-domains` requires `--token` in production and only authorizes
-  ACME certificate issuance while a tunnel for that domain is actively open.
+- Always set `--token` or `--tokens-file` on a public relay; otherwise anyone
+  can open tunnels.
+- `--allow-custom-domains` requires auth in production and only authorizes ACME
+  certificate issuance while a tunnel for that domain is actively open.
 - Leave `--tcp-ports` empty if you don't need raw TCP tunnels on a public relay.
 - Tunnelled HTTP traffic terminates TLS at the relay and travels to your machine
   over the encrypted tunnel. The relay sees decrypted HTTP (it has to route by
   host), so run relays you trust.
-- Never commit your `.env`.
+- Never commit your `.env` or tokens file.
 
 ## Roadmap
 
@@ -269,7 +337,7 @@ Requires Go 1.26+.
 - [x] Expiring tunnels (`--expires 2h`)
 - [x] Raw TCP tunnels (databases, SSH), not just HTTP
 - [x] Custom domains (`CNAME` to the relay)
-- [ ] Per-token reserved subdomains + a multi-user registry
+- [x] Per-token reserved subdomains + a multi-user registry
 
 ## License
 
